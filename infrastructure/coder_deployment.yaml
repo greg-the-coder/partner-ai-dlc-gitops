@@ -298,6 +298,14 @@ Resources:
                   - events:List*
                   - sts:AssumeRole
                 Resource: "*"
+              # RDS IAM database authentication: allow coderd (via Pod Identity
+              # on the coder service account) to mint a short-lived auth token
+              # for the coder_iam DB role instead of using a password. Scoped to
+              # this Aurora cluster's resource id. Note: rds-db:connect lives in
+              # the rds-db service namespace and is NOT covered by rds:* above.
+              - Effect: Allow
+                Action: rds-db:connect
+                Resource: !Sub 'arn:aws:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${CoderAuroraCluster.DBClusterResourceId}/coder_iam'
 
   KMSSecretsKey:
     Type: AWS::KMS::Key
@@ -739,9 +747,13 @@ Resources:
       MasterUsername: !Ref Username
       # RDS manages the master password in AWS Secrets Manager (KMS-encrypted)
       # and can rotate it; no plaintext DB password lives in this template. The
-      # deploy build reads the managed secret via the CodeBuild/pod role
-      # (secretsmanager:GetSecretValue) to assemble CODER_PG_CONNECTION_URL.
+      # master credential is used only at deploy time to bootstrap the coder_iam
+      # role (GRANT rds_iam); coderd itself connects with RDS IAM auth and never
+      # uses a password (see EnableIAMDatabaseAuthentication below).
       ManageMasterUserPassword: true
+      # Allow coderd to authenticate with short-lived RDS IAM auth tokens minted
+      # via Pod Identity (CODER_PG_AUTH=awsiamrds) instead of a DB password.
+      EnableIAMDatabaseAuthentication: true
       DatabaseName: !Ref DatabaseName
       Port: 5432
       DBSubnetGroupName: !Ref CoderAuroraSubnetGroup
@@ -956,6 +968,54 @@ Resources:
                   }
                   trap 'rc=$?; if [ "$rc" -ne 0 ]; then signal_failure; fi' EXIT
                   
+                  # Bootstrap RDS IAM auth for coderd and (re)write a passwordless
+                  # coder-db-url. CodeBuild is not in the VPC and cannot reach the
+                  # private Aurora endpoint, so the coder_iam role (GRANT rds_iam)
+                  # is created by an in-cluster psql Job using the RDS-managed
+                  # master credential. coderd then connects with per-connection RDS
+                  # IAM auth tokens (CODER_PG_AUTH=awsiamrds) and no DB password.
+                  # Idempotent: safe to re-run (RetryFlag) and after an Aurora
+                  # endpoint change.
+                  bootstrap_coder_iam_db() {
+                    echo ">>> Bootstrapping RDS IAM auth (coder_iam role + passwordless coder-db-url)"
+
+                    DB_SECRET_JSON=$(aws secretsmanager get-secret-value --secret-id "$DBSecretArn" --query SecretString --output text)
+                    DB_MASTER_USER=$(printf '%s' "$DB_SECRET_JSON" | jq -r '.username')
+                    DB_MASTER_PASS=$(printf '%s' "$DB_SECRET_JSON" | jq -r '.password')
+
+                    # Temp secret with master creds + target role names; consumed
+                    # by the Job then deleted. Never referenced by coderd.
+                    kubectl create secret generic db-iam-bootstrap -n coder \
+                      --from-literal=PGHOST="$PostgreSQLClusterAddress" \
+                      --from-literal=PGPORT="$PostgreSQLPort" \
+                      --from-literal=PGUSER="$DB_MASTER_USER" \
+                      --from-literal=PGPASSWORD="$DB_MASTER_PASS" \
+                      --from-literal=PGDATABASE="$DatabaseName" \
+                      --from-literal=PGSSLMODE="require" \
+                      --from-literal=IAM_USER="coder_iam" \
+                      --from-literal=DB_OWNER="$DB_MASTER_USER" \
+                      --dry-run=client -o yaml | kubectl apply -f -
+
+                    kubectl delete job coder-iam-bootstrap -n coder --ignore-not-found
+                    kubectl apply -f "$CODER_GITOPS_DIR/infrastructure/k8s/coder-iam-bootstrap-job.yaml"
+
+                    if ! kubectl wait --for=condition=complete job/coder-iam-bootstrap -n coder --timeout=300s; then
+                      echo "coder_iam bootstrap Job did not complete; dumping logs:"
+                      kubectl logs job/coder-iam-bootstrap -n coder || true
+                      kubectl delete secret db-iam-bootstrap -n coder --ignore-not-found
+                      return 1
+                    fi
+                    kubectl logs job/coder-iam-bootstrap -n coder || true
+
+                    # Remove the temp master-cred secret and the completed Job.
+                    kubectl delete secret db-iam-bootstrap -n coder --ignore-not-found
+                    kubectl delete job coder-iam-bootstrap -n coder --ignore-not-found
+
+                    # Passwordless DSN; sslmode=require is mandatory for RDS IAM auth.
+                    PostgreSQLConnectionURL="postgresql://coder_iam@${PostgreSQLClusterAddress}:${PostgreSQLPort}/${DatabaseName}?sslmode=require"
+                    kubectl create secret generic coder-db-url -n coder --from-literal=url="$PostgreSQLConnectionURL" --dry-run=client -o yaml | kubectl apply -f -
+                  }
+
                   if [ "$BUILD_SUCCESS" = "true" ]; then
                     echo "EKS cluster creation successful"
                     
@@ -976,6 +1036,8 @@ Resources:
 
                     cp "$CODER_GITOPS_DIR/infrastructure/k8s/gp3-storageclass.yaml" storageclass.yaml
                     cp "$CODER_GITOPS_DIR/infrastructure/helm/coder-values.yaml" coder-core-values-v2.yaml
+                    # Region used by the AWS SDK in coderd to sign RDS IAM auth tokens.
+                    sed -i "s|AWS_REGION_PLACEHOLDER|${AWSRegion}|g" coder-core-values-v2.yaml
                     helm repo add coder-v2 https://helm.coder.com/v2
                     helm repo update
 
@@ -1014,12 +1076,8 @@ Resources:
                         --fargate-profile-name coder-workspaces
                       echo "Fargate profile is ACTIVE"
 
-                      DB_SECRET_JSON=$(aws secretsmanager get-secret-value --secret-id "$DBSecretArn" --query SecretString --output text)
-                      DB_USER=$(printf '%s' "$DB_SECRET_JSON" | jq -r '.username')
-                      DB_PASS_ENC=$(printf '%s' "$DB_SECRET_JSON" | jq -r '.password | @uri')
-                      PostgreSQLConnectionURL="postgresql://${DB_USER}:${DB_PASS_ENC}@${PostgreSQLClusterAddress}:${PostgreSQLPort}/${DatabaseName}"
-                      kubectl create secret generic coder-db-url -n coder --from-literal=url="$PostgreSQLConnectionURL" --dry-run=client -o yaml | kubectl apply -f -
-                 
+                      bootstrap_coder_iam_db
+
                       helm install coder coder-v2/coder --namespace coder --values coder-core-values-v2.yaml --version "${CoderVersion}"
                     fi
 
@@ -1104,21 +1162,20 @@ Resources:
                       sed -i "s|\*.coder.example.com|$CODER_CLOUDFRONT_WILDCARD|g" coder-core-values-v2.yaml
                       helm upgrade coder coder-v2/coder --namespace coder --values coder-core-values-v2.yaml --version "${CoderVersion}"
 
-                      # Ensure coder-db-url matches the current Aurora endpoint. On a RetryFlag=True
-                      # re-run the Aurora cluster may have been recreated with a new endpoint; refresh
-                      # the secret (idempotent) and restart coder so it reconnects. No-op on a fresh
+                      # Ensure coder_iam + the passwordless coder-db-url match the current
+                      # Aurora endpoint. On a RetryFlag=True re-run the Aurora cluster may
+                      # have been recreated (new endpoint, coder_iam role gone); re-bootstrap
+                      # RDS IAM auth and restart coder so it reconnects. No-op on a fresh
                       # deploy where the value is already current.
-                      DB_SECRET_JSON=$(aws secretsmanager get-secret-value --secret-id "$DBSecretArn" --query SecretString --output text)
-                      DB_USER=$(printf '%s' "$DB_SECRET_JSON" | jq -r '.username')
-                      DB_PASS_ENC=$(printf '%s' "$DB_SECRET_JSON" | jq -r '.password | @uri')
-                      PostgreSQLConnectionURL="postgresql://${DB_USER}:${DB_PASS_ENC}@${PostgreSQLClusterAddress}:${PostgreSQLPort}/${DatabaseName}"
+                      DESIRED_DB_URL="postgresql://coder_iam@${PostgreSQLClusterAddress}:${PostgreSQLPort}/${DatabaseName}?sslmode=require"
+                      EXISTING_DB_URL=""
                       if kubectl -n coder get secret coder-db-url >/dev/null 2>&1; then
                         EXISTING_DB_URL=$(kubectl -n coder get secret coder-db-url -o jsonpath='{.data.url}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-                        if [ "$EXISTING_DB_URL" != "$PostgreSQLConnectionURL" ]; then
-                          echo "coder-db-url differs from the current Aurora endpoint; refreshing and restarting coder."
-                          kubectl -n coder create secret generic coder-db-url --from-literal=url="$PostgreSQLConnectionURL" --dry-run=client -o yaml | kubectl apply -f -
-                          kubectl -n coder rollout restart deploy/coder || true
-                        fi
+                      fi
+                      if [ "$EXISTING_DB_URL" != "$DESIRED_DB_URL" ]; then
+                        echo "coder-db-url differs from the current Aurora endpoint; re-bootstrapping RDS IAM auth and restarting coder."
+                        bootstrap_coder_iam_db
+                        kubectl -n coder rollout restart deploy/coder || true
                       fi
 
                       kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=coder -n coder --timeout=300s

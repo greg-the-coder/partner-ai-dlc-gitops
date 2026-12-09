@@ -1,0 +1,49 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: coder-iam-bootstrap
+  namespace: coder
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        app: coder-iam-bootstrap
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: psql
+          image: public.ecr.aws/docker/library/postgres:16
+          # Master creds + target role names are supplied by the temporary
+          # db-iam-bootstrap secret (created and deleted by the deploy build).
+          # psql auto-reads PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE/PGSSLMODE;
+          # IAM_USER and DB_OWNER drive the GRANTs below.
+          envFrom:
+            - secretRef:
+                name: db-iam-bootstrap
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              echo "Ensuring RDS IAM DB role ${IAM_USER} exists on ${PGDATABASE}..."
+              # Postgres has no CREATE ROLE IF NOT EXISTS; guard in shell (and
+              # avoid a DO $$ ... $$ block, whose doubled dollars get mangled by
+              # upstream shell/CloudFormation substitution).
+              ROLE_EXISTS=$(psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = '${IAM_USER}'")
+              if [ "$ROLE_EXISTS" != "1" ]; then
+                psql -v ON_ERROR_STOP=1 -c "CREATE ROLE \"${IAM_USER}\" WITH LOGIN;"
+                echo "Created role ${IAM_USER}."
+              else
+                echo "Role ${IAM_USER} already exists; skipping create."
+              fi
+              # GRANTs are idempotent. rds_iam lets the role authenticate with an
+              # RDS IAM auth token (no password); DB_OWNER membership + privileges
+              # give coderd ownership-equivalent access to its schema.
+              psql -v ON_ERROR_STOP=1 \
+                -c "GRANT rds_iam TO \"${IAM_USER}\";" \
+                -c "GRANT \"${DB_OWNER}\" TO \"${IAM_USER}\";" \
+                -c "GRANT ALL PRIVILEGES ON DATABASE \"${PGDATABASE}\" TO \"${IAM_USER}\";" \
+                -c "GRANT ALL ON SCHEMA public TO \"${IAM_USER}\";"
+              echo "RDS IAM bootstrap complete for ${IAM_USER}."
