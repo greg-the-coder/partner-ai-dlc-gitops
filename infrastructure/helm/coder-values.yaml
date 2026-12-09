@@ -19,6 +19,16 @@ coder:
       secretKeyRef:
         key: url
         name: coder-db-url
+  # Authenticate to Aurora with RDS IAM auth instead of a password. coderd mints
+  # a short-lived RDS auth token (via Pod Identity) for every new DB connection;
+  # coder-db-url is passwordless (postgresql://coder_iam@host/db?sslmode=require).
+  # Requires the coder_iam DB role (GRANT rds_iam) and rds-db:connect on the role.
+  - name: CODER_PG_AUTH
+    value: "awsiamrds"
+  # Region the AWS SDK uses to sign the RDS auth token. Patched to the stack
+  # region at deploy time (sed AWS_REGION_PLACEHOLDER -> $AWSRegion).
+  - name: AWS_REGION
+    value: "AWS_REGION_PLACEHOLDER"
   - name: CODER_DISABLE_PASSWORD_AUTH
     value: "false"      
   - name: CODER_SWAGGER_ENABLE
