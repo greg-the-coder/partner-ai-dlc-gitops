@@ -661,6 +661,50 @@ Resources:
       FileSystemTags:
         - Key: Name
           Value: !Sub '${EKSClusterName}-workspace-homes'
+      # Harden the shared workspace-homes filesystem (coder/registry#1333). Each
+      # workspace mounts only its own access point (root /workspaces/<workspace-id>,
+      # volume handle <fs-id>::<access-point-id>); this policy enforces that at the
+      # filesystem level so a workspace cannot bypass its access point and mount
+      # the shared filesystem root. NOTE: this requires every mount to use *an*
+      # access point but does not bind a specific access point to a specific
+      # workspace; for stronger isolation use separate filesystems / security
+      # groups for pods / tightly scoped k8s + AWS permissions per the EFS review.
+      FileSystemPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # Permit NFS client mounts/writes only when they go through a mount
+          # target AND present an EFS access point ARN.
+          - Sid: AllowWorkspaceAccessPointsOnly
+            Effect: Allow
+            Principal:
+              AWS: '*'
+            Action:
+              - elasticfilesystem:ClientMount
+              - elasticfilesystem:ClientWrite
+            Condition:
+              Bool:
+                elasticfilesystem:AccessedViaMountTarget: 'true'
+              ArnLike:
+                elasticfilesystem:AccessPointArn: !Sub 'arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*'
+          # Deny any mount/write/root attempt that does not present an access
+          # point ARN (i.e. a direct filesystem-root mount).
+          - Sid: DenyMountsWithoutAccessPoint
+            Effect: Deny
+            Principal:
+              AWS: '*'
+            Action:
+              - elasticfilesystem:ClientMount
+              - elasticfilesystem:ClientWrite
+              - elasticfilesystem:ClientRootAccess
+            Condition:
+              'Null':
+                elasticfilesystem:AccessPointArn: 'true'
+          # Never allow NFS root (uid/gid 0) access to the filesystem.
+          - Sid: DenyRootAccess
+            Effect: Deny
+            Principal:
+              AWS: '*'
+            Action: elasticfilesystem:ClientRootAccess
 
   EfsMountTarget1:
     Type: AWS::EFS::MountTarget

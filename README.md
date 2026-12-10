@@ -384,9 +384,54 @@ terraform apply -auto-approve
 - **VPC** — public/private/Fargate subnets across 2 AZs, NAT gateways for egress
 - **EFS** — persistent workspace home directories (Fargate-compatible). Uses
   `DeletionPolicy: Retain` so a stack rollback/delete never destroys home dirs.
+  A restrictive **filesystem policy** (`FileSystemPolicy`) requires every mount
+  to go through an EFS **access point** and denies direct filesystem-root and
+  `ClientRootAccess` mounts, so a workspace cannot bypass its own access point to
+  reach the shared root (see [EFS access isolation](#efs-access-isolation)).
 - **ECR** — three `coder-workspace-*` repositories holding the Fargate workspace images built by the [image pipeline stack](#step-1-build-workspace-images-codebuild_image_pipelineyaml)
 - **Secrets Manager** — admin password, session token, Amazon Bedrock API key
 - **IAM** — `<cluster>-workshop-user` workspace role (Bedrock, S3, Secrets Manager, EKS, EFS, etc.), where `<cluster>` is `EKSClusterName` so multiple environments can coexist in one account
+
+### EFS access isolation
+
+One shared EFS filesystem (`<cluster>-workspace-homes`) stores every workspace
+home directory. Each workspace gets its own **access point** rooted at
+`/workspaces/<workspace-id>`, mounted at `/home/coder`, and its persistent
+volume uses the CSI handle `<file-system-id>::<access-point-id>` — never a
+filesystem-only handle, which would request the shared root (see
+[coder/registry#1333](https://github.com/coder/registry/pull/1333)).
+
+The filesystem's `FileSystemPolicy` enforces this at the filesystem level:
+
+- `ClientMount`/`ClientWrite` are allowed **only** through a mount target and
+  **only** when an EFS access-point ARN is presented.
+- Mounts that present no access point (a direct filesystem-root mount) are
+  denied.
+- `ClientRootAccess` (NFS uid/gid 0) is always denied.
+
+**Validated behavior:** a normal access-point workspace stays healthy; a
+workspace whose volume requests the filesystem root never obtains a usable home
+directory (its agent stays `connecting`).
+
+**Prerequisites** this stack already satisfies: a mount target in each Fargate
+AZ, and a mount-target security group allowing NFS/TCP 2049 from the workspace
+pods (here, the VPC CIDR).
+
+**Known limitation:** the policy enforces that *an* access point is used, but
+does not cryptographically bind a specific access point to a specific workspace.
+A user who learns another workspace's access-point ID and can reach a mount
+target could attempt to mount it. For stronger isolation use one or more of:
+separate filesystems per team/tenant/trust boundary, security groups for Pods,
+tightly scoped Kubernetes permissions (so users cannot create/modify arbitrary
+PVs/PVCs/Pods), and restricted AWS permissions (do not grant
+`elasticfilesystem:DescribeAccessPoints` to workspaces unless required).
+
+**Cleanup caution:** because root mounts are blocked, deleted workspace
+directories cannot be reclaimed by mounting the filesystem root. Use a
+narrowly scoped administrative access point rooted at `/workspaces` and remove
+only the intended directory — never a general-purpose access point rooted at
+`/`. Applying the policy changes mount behavior for every workspace on the
+filesystem; validate on a dedicated test filesystem first when possible.
 
 ## Troubleshooting
 
