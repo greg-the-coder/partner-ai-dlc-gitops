@@ -1,0 +1,277 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Phase 0 spike: CloudFormation-native EKS Auto Mode cluster (no eksctl) in a
+  private-subnet VPC with a regional NAT gateway. Test-only; delete after the
+  spikes.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: spike
+    AllowedPattern: '^[a-z][a-z0-9]{0,9}$'
+  KubernetesVersion:
+    Type: String
+    Default: '1.37'
+  VpcCidr:
+    Type: String
+    Default: 10.20.0.0/16
+  Zone1:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-2a
+  Zone2:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: us-east-2b
+  ClusterAdminPrincipalArn:
+    Type: String
+    Description: IAM role ARN that gets cluster admin through an access entry.
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - {Key: Name, Value: !Sub 'aidlc-${EnvironmentName}'}
+        - {Key: 'aidlc:environment', Value: !Ref EnvironmentName}
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - {Key: Name, Value: !Sub 'aidlc-${EnvironmentName}'}
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref Vpc
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref Zone1
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 4, 14]]
+      Tags:
+        - {Key: Name, Value: !Sub 'aidlc-${EnvironmentName}-private-1'}
+        - {Key: kubernetes.io/role/internal-elb, Value: '1'}
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref Zone2
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 4, 14]]
+      Tags:
+        - {Key: Name, Value: !Sub 'aidlc-${EnvironmentName}-private-2'}
+        - {Key: kubernetes.io/role/internal-elb, Value: '1'}
+
+  NatGatewayEIP1:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGatewayEIP2:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      AvailabilityMode: regional
+      ConnectivityType: public
+      VpcId: !Ref Vpc
+      AvailabilityZoneAddresses:
+        - AvailabilityZone: !Ref Zone1
+          AllocationIds: [!GetAtt NatGatewayEIP1.AllocationId]
+        - AvailabilityZone: !Ref Zone2
+          AllocationIds: [!GetAtt NatGatewayEIP2.AllocationId]
+      Tags:
+        - {Key: Name, Value: !Sub 'aidlc-${EnvironmentName}'}
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet1
+
+  PrivateSubnet2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet2
+
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-eks-cluster'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: eks.amazonaws.com}
+            Action: [sts:AssumeRole, sts:TagSession]
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSComputePolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSBlockStoragePolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSLoadBalancingPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSNetworkingPolicy'
+
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-eks-node'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly'
+
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: !Sub 'aidlc-${EnvironmentName} secrets and EBS encryption'
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'}
+            Action: kms:*
+            Resource: '*'
+          # EKS Auto Mode creates and attaches EBS volumes as the cluster
+          # role; without these grants EC2 deletes each new encrypted
+          # volume right after creating it (InvalidVolume.NotFound).
+          - Sid: AutoModeEbs
+            Effect: Allow
+            Principal: {AWS: !GetAtt ClusterRole.Arn}
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub 'ec2.${AWS::Region}.amazonaws.com'
+                kms:CallerAccount: !Ref AWS::AccountId
+          - Sid: AutoModeEbsGrants
+            Effect: Allow
+            Principal: {AWS: !GetAtt ClusterRole.Arn}
+            Action: kms:CreateGrant
+            Resource: '*'
+            Condition:
+              Bool:
+                kms:GrantIsForAWSResource: 'true'
+
+  Cluster:
+    Type: AWS::EKS::Cluster
+    Properties:
+      Name: !Sub 'aidlc-${EnvironmentName}'
+      Version: !Ref KubernetesVersion
+      RoleArn: !GetAtt ClusterRole.Arn
+      BootstrapSelfManagedAddons: false
+      AccessConfig:
+        AuthenticationMode: API
+        BootstrapClusterCreatorAdminPermissions: false
+      ComputeConfig:
+        Enabled: true
+        NodeRoleArn: !GetAtt NodeRole.Arn
+        NodePools: [system]
+      KubernetesNetworkConfig:
+        ServiceIpv4Cidr: 172.20.0.0/16
+        ElasticLoadBalancing: {Enabled: true}
+      StorageConfig:
+        BlockStorage: {Enabled: true}
+      EncryptionConfig:
+        - Provider: {KeyArn: !GetAtt KmsKey.Arn}
+          Resources: [secrets]
+      ResourcesVpcConfig:
+        SubnetIds: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+        EndpointPublicAccess: true
+        EndpointPrivateAccess: true
+      Tags:
+        - {Key: 'aidlc:environment', Value: !Ref EnvironmentName}
+
+  ClusterAdminAccess:
+    Type: AWS::EKS::AccessEntry
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !Ref ClusterAdminPrincipalArn
+      AccessPolicies:
+        - PolicyArn: !Sub 'arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'
+          AccessScope: {Type: cluster}
+
+  # coderd's AWS identity (EKS Pod Identity): Bedrock only, for AI Gateway's
+  # Mantle and InvokeModel providers.
+  CoderServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-coderd'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: pods.eks.amazonaws.com}
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: bedrock
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock-mantle:CreateInference
+                  - bedrock-mantle:ListModels
+                  - bedrock-mantle:GetModel
+                Resource: '*'
+
+  CoderServerPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: coder
+      ServiceAccount: coder
+      RoleArn: !GetAtt CoderServerRole.Arn
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  NodeRoleName:
+    Value: !Ref NodeRole
+  KmsKeyArn:
+    Value: !GetAtt KmsKey.Arn
+  ServiceCidr:
+    Value: 172.20.0.0/16
+  NatGatewayPublicIps:
+    Value: !Join [',', [!Ref NatGatewayEIP1, !Ref NatGatewayEIP2]]

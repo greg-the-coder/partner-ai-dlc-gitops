@@ -1,0 +1,26 @@
+# Phase 0 spike: minimal Coder 2.40.4 install (single replica, in-cluster
+# PostgreSQL, ClusterIP only; reached with kubectl port-forward).
+coder:
+  serviceAccount:
+    name: coder
+    workspacePerms: false
+    workspaceNamespaces:
+      - name: coder-ws
+        workspacePerms: true
+        enableDeployments: false
+  nodeSelector:
+    karpenter.sh/nodepool: coder-control-plane
+  tolerations:
+    - {key: coder.com/node-pool, operator: Equal, value: coder-control-plane, effect: NoSchedule}
+  resources:
+    requests: {cpu: "1", memory: 2Gi}
+    limits: {cpu: "2", memory: 4Gi}
+  service:
+    type: ClusterIP
+  env:
+    - name: CODER_PG_CONNECTION_URL
+      valueFrom: {secretKeyRef: {name: spike-postgres, key: url}}
+    - name: CODER_ACCESS_URL
+      value: http://coder.coder.svc.cluster.local
+    - name: CODER_TELEMETRY_ENABLE
+      value: "false"

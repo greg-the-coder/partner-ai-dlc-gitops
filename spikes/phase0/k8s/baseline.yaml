@@ -1,0 +1,98 @@
+# Phase 0 spike: cluster baseline (node pools, EBS StorageClass, coder-ws
+# namespace and base egress policy). Mirrors the CE 1.0.8 deploy script, with
+# a single Nitro sandbox workspace pool (D15) and EBS-only storage (D7).
+# Placeholders: __VPC_CIDR__, __SERVICE_CIDR__, __DNS_IP__, __KMS_KEY_ARN__.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: amazon-vpc-cni
+  namespace: kube-system
+data:
+  enable-network-policy-controller: "true"
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: coder-control-plane
+spec:
+  template:
+    spec:
+      nodeClassRef: {group: eks.amazonaws.com, kind: NodeClass, name: default}
+      taints:
+        - {key: coder.com/node-pool, value: coder-control-plane, effect: NoSchedule}
+      requirements:
+        - {key: karpenter.sh/capacity-type, operator: In, values: ["on-demand"]}
+        - {key: node.kubernetes.io/instance-type, operator: In, values: ["m7a.large", "m6a.large", "m7a.xlarge", "m6a.xlarge"]}
+      expireAfter: 336h
+  limits: {cpu: "32", memory: 128Gi}
+  disruption: {consolidationPolicy: WhenEmpty, consolidateAfter: 5m}
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: nitro-sandbox
+spec:
+  template:
+    spec:
+      nodeClassRef: {group: eks.amazonaws.com, kind: NodeClass, name: default}
+      taints:
+        - {key: coder.com/node-pool, value: nitro-sandbox, effect: NoSchedule}
+      requirements:
+        - {key: karpenter.sh/capacity-type, operator: In, values: ["on-demand"]}
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [m7a.xlarge, m7a.2xlarge, m7a.4xlarge, m6a.xlarge, m6a.2xlarge, m6a.4xlarge]
+      expireAfter: 336h
+      terminationGracePeriod: 24h
+  limits: {cpu: "64", memory: 256Gi}
+  disruption: {consolidationPolicy: WhenEmpty, consolidateAfter: 10m}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: coder-ws-gp3
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.eks.amazonaws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  encrypted: "true"
+  kmsKeyId: __KMS_KEY_ARN__
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: coder-ws
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: coder-ws
+  namespace: coder-ws
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coder-ws-egress
+  namespace: coder-ws
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [__VPC_CIDR__, __SERVICE_CIDR__, 169.254.0.0/16]
+    - to:
+        - ipBlock: {cidr: __DNS_IP__/32}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock: {cidr: 169.254.170.23/32}
+      ports:
+        - {protocol: TCP, port: 80}

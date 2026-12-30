@@ -1,0 +1,62 @@
+# Phase 0 spike only: a throwaway in-cluster PostgreSQL for Coder (the real
+# stack uses Aurora with IAM auth). Placeholder: __PG_PASSWORD__.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: coder
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: spike-postgres
+  namespace: coder
+stringData:
+  password: __PG_PASSWORD__
+  url: postgres://coder:__PG_PASSWORD__@spike-postgres.coder.svc:5432/coder?sslmode=disable
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: spike-postgres
+  namespace: coder
+spec:
+  serviceName: spike-postgres
+  replicas: 1
+  selector:
+    matchLabels: {app: spike-postgres}
+  template:
+    metadata:
+      labels: {app: spike-postgres}
+    spec:
+      nodeSelector: {karpenter.sh/nodepool: coder-control-plane}
+      tolerations:
+        - {key: coder.com/node-pool, operator: Equal, value: coder-control-plane, effect: NoSchedule}
+      containers:
+        - name: postgres
+          image: public.ecr.aws/docker/library/postgres:17
+          env:
+            - {name: POSTGRES_USER, value: coder}
+            - {name: POSTGRES_DB, value: coder}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: spike-postgres, key: password}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports: [{containerPort: 5432}]
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: coder-ws-gp3
+        resources: {requests: {storage: 20Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spike-postgres
+  namespace: coder
+spec:
+  selector: {app: spike-postgres}
+  ports: [{port: 5432}]

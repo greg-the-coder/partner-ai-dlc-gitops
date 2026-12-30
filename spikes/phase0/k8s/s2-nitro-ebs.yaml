@@ -1,0 +1,46 @@
+# Phase 0 spike S2: a workspace-shaped pod in a Nitro sandbox with a
+# ReadWriteOncePod EBS home volume, on the nitro-sandbox pool.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spike-home
+  namespace: coder-ws
+spec:
+  accessModes: [ReadWriteOncePod]
+  storageClassName: coder-ws-gp3
+  resources:
+    requests:
+      storage: 30Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: spike-nitro-ebs
+  namespace: coder-ws
+  labels:
+    app: spike-nitro-ebs
+spec:
+  runtimeClassName: isolated-sandbox
+  serviceAccountName: coder-ws
+  automountServiceAccountToken: false
+  nodeSelector:
+    karpenter.sh/nodepool: nitro-sandbox
+  tolerations:
+    - {key: coder.com/node-pool, operator: Equal, value: nitro-sandbox, effect: NoSchedule}
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  containers:
+    - name: dev
+      image: public.ecr.aws/docker/library/ubuntu:24.04
+      command: ["sleep", "infinity"]
+      resources:
+        requests: {cpu: "2", memory: 4Gi}
+        limits: {cpu: "2", memory: 4Gi}
+      volumeMounts:
+        - {name: home, mountPath: /home/coder}
+  volumes:
+    - name: home
+      persistentVolumeClaim:
+        claimName: spike-home
