@@ -87,6 +87,11 @@ resource "kubernetes_persistent_volume_claim_v1" "home" {
 
 resource "kubernetes_pod_v1" "main" {
   count = data.coder_workspace.me.start_count
+  # A prebuild claim changes the agent token and the prebuild label; ignoring
+  # them keeps the running pod (and its sandbox) instead of replacing it.
+  lifecycle {
+    ignore_changes = [spec[0].container[0].env, metadata[0].labels]
+  }
   metadata {
     name      = local.name
     namespace = "coder-ws"
@@ -96,7 +101,13 @@ resource "kubernetes_pod_v1" "main" {
     runtime_class_name              = "isolated-sandbox"
     service_account_name            = "coder-ws"
     automount_service_account_token = false
-    node_selector                   = { "karpenter.sh/nodepool" = "nitro-sandbox" }
+    # The isolated-sandbox RuntimeClass adds eks.amazonaws.com/nitro-sandbox to
+    # the pod's nodeSelector; listing it here avoids drift that would force a
+    # pod replacement on every build, including prebuild claims.
+    node_selector = {
+      "karpenter.sh/nodepool"           = "nitro-sandbox"
+      "eks.amazonaws.com/nitro-sandbox" = "true"
+    }
     toleration {
       key      = "coder.com/node-pool"
       operator = "Equal"

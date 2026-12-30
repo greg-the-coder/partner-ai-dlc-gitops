@@ -39,7 +39,7 @@ spec:
   policyTypes: ["Egress"]
   egress:
     - to:
-        - domainNames: ["api.anthropic.com", "github.com", "*.github.com"]
+        - domainNames: ["api.anthropic.com", "claude.ai", "downloads.claude.ai", "github.com", "*.github.com"]
       ports:
         - {protocol: TCP, port: 443}
     - to:

@@ -1,0 +1,21 @@
+# Phase 0 spike S6: external provisioners for Agent Relay builds. The
+# coder-provisioner chart only grants RBAC in its own namespace, so the
+# Role/RoleBinding for coder-ws come from k8s/relay-provisioner-rbac.yaml.
+coder:
+  replicaCount: 2
+  serviceAccount:
+    name: coder-provisioner-relay
+    workspacePerms: false
+  env:
+    - name: CODER_URL
+      value: http://coder.coder.svc.cluster.local
+  nodeSelector:
+    karpenter.sh/nodepool: coder-control-plane
+  tolerations:
+    - {key: coder.com/node-pool, operator: Equal, value: coder-control-plane, effect: NoSchedule}
+  resources:
+    requests: {cpu: 500m, memory: 512Mi}
+provisionerDaemon:
+  pskSecretName: ""
+  keySecretName: agent-relay-provisioner-key
+  keySecretKey: key

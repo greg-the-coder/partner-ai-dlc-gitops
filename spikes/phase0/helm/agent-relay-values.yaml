@@ -1,0 +1,27 @@
+# Phase 0 spike S6: Agent Relay daemon. The pool's environment key is a
+# placeholder until the Anthropic environment exists, so the pool is expected
+# to fail at Anthropic while every Coder-side check passes.
+coderd:
+  url: http://coder.coder.svc.cluster.local
+  sessionToken:
+    secretName: agent-relay-coderd
+    key: session-token
+pools:
+  claudeCode:
+    - name: spike-claude
+      secret_env: CLAUDE_ENVIRONMENT_SECRET
+      organization: coder
+      template: relay-claude-code
+      dispatch_deadline: 10m
+      idle_release_timeout: 30m
+secretEnv:
+  - name: CLAUDE_ENVIRONMENT_SECRET
+    secretName: agent-relay-pools
+    key: claude-environment-secret
+nodeSelector:
+  karpenter.sh/nodepool: coder-control-plane
+tolerations:
+  - {key: coder.com/node-pool, operator: Equal, value: coder-control-plane, effect: NoSchedule}
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {cpu: "1", memory: 512Mi}
