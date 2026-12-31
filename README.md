@@ -223,7 +223,7 @@ workspace is a Deployment in its own EC2 Nitro sandbox (`isolated-sandbox` Runti
 node pool) with an encrypted EBS home volume (`coder-ws-gp3`, resizable), code-server, and a
 **CPU** parameter of 2, 4 or 8 vCPUs (4 GiB of memory per vCPU). Each template has a **Standard**
 preset with `PrebuildsPerTemplate` prebuilt workspaces, so a new workspace is usually claimed
-rather than built.
+rather than built (code-server starts at the claim, so it runs with the user's environment).
 
 The **Claude Code**, **Codex**, and **Kiro CLI** templates connect to the
 [Agent Toolkit for AWS](https://aws.amazon.com/products/developer-tools/agent-toolkit-for-aws/)

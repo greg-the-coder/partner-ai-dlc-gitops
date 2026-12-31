@@ -104,7 +104,9 @@ locals {
   home_dir   = "/home/coder"
   access_url = trimsuffix(data.coder_workspace.me.access_url, "/")
   name       = "coder-${data.coder_workspace.me.id}"
-  cpu        = tonumber(data.coder_parameter.cpu.value)
+  # 0 while the workspace is an unclaimed prebuild.
+  owner_start_count = data.coder_workspace.me.is_prebuild ? 0 : data.coder_workspace.me.start_count
+  cpu               = tonumber(data.coder_parameter.cpu.value)
   # Nitro sandbox VMs are sized by the pod's limits; 4 GiB per vCPU matches
   # the m7a/m6a nodes.
   memory_gib = local.cpu * 4
@@ -321,8 +323,11 @@ module "coder-login" {
   agent_id = coder_agent.dev.id
 }
 
+# Long-running processes keep the environment they started with, and a
+# claimed prebuild keeps its processes, so IDE servers start only once a
+# user owns the workspace (the claim build adds them).
 module "code-server" {
-  count      = data.coder_workspace.me.start_count
+  count      = local.owner_start_count
   source     = "registry.coder.com/coder/code-server/coder"
   version    = "1.6.0"
   agent_id   = coder_agent.dev.id
@@ -348,7 +353,7 @@ module "kiro" {
 # The Kiro IDE downloads its remote server on first connect, so the Jupyter
 # extension is installed then (a background poller waits for the server).
 resource "coder_script" "kiro_jupyter_extension" {
-  count              = var.kiro_ide ? data.coder_workspace.me.start_count : 0
+  count              = var.kiro_ide ? local.owner_start_count : 0
   agent_id           = coder_agent.dev.id
   display_name       = "Kiro: Jupyter extension"
   icon               = "/icon/kiro.svg"
