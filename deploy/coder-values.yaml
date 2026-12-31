@@ -1,0 +1,119 @@
+# Helm values for Coder Premium in the AI-DLC demo platform.
+# Chart defaults: https://github.com/coder/coder/blob/main/helm/coder/values.yaml
+#
+# deploy/coder-deploy.sh replaces these placeholders before installing, and
+# sets coder.replicaCount (2 or more with a Premium license, otherwise 1):
+#   AIDLC_ACCESS_URL    https://<CloudFront domain>
+#   AIDLC_AWS_REGION    stack Region (signs the RDS IAM auth tokens)
+#   AIDLC_CLUSTER_NAME  EKS cluster name (load balancer tags)
+#   AIDLC_LB_SUBNETS    the stack's two private subnet IDs
+#   AIDLC_VPC_CIDR      the environment's VPC CIDR
+
+coder:
+  env:
+    - name: CODER_ACCESS_URL
+      value: "AIDLC_ACCESS_URL"
+    # Passwordless database access: coderd signs in as the coder_iam role with
+    # short-lived RDS IAM auth tokens from EKS Pod Identity.
+    - name: CODER_PG_CONNECTION_URL
+      valueFrom:
+        secretKeyRef:
+          key: url
+          name: coder-db-url
+    - name: CODER_PG_AUTH
+      value: "awsiamrds"
+    - name: AWS_REGION
+      value: "AIDLC_AWS_REGION"
+    - name: CODER_REDIRECT_TO_ACCESS_URL
+      value: "false"
+    - name: CODER_TLS_ENABLE
+      value: "false"
+    - name: CODER_SWAGGER_ENABLE
+      value: "false"
+    - name: CODER_DERP_SERVER_ENABLE
+      value: "true"
+    - name: CODER_PROVISIONER_DAEMONS
+      value: "3"
+    # Requests reach coderd through CloudFront, the VPC origin and the NLB.
+    # coderd trusts X-Forwarded-For only from VPC addresses and uses the
+    # rightmost address outside the VPC, so a client can't spoof it.
+    - name: CODER_PROXY_TRUSTED_HEADERS
+      value: "X-Forwarded-For"
+    - name: CODER_PROXY_TRUSTED_ORIGINS
+      value: "AIDLC_VPC_CIDR"
+
+  replicaCount: 1
+
+  # coderd runs on the coder-control-plane node pool (tainted
+  # coder.com/node-pool=coder-control-plane), one replica per Availability
+  # Zone. The chart sets CODER_DERP_SERVER_RELAY_URL and CODER_CLUSTER_HOST
+  # from the pod IP; replicas reach each other on 8080 (DERP) and 6222 (NATS),
+  # and no NetworkPolicy selects the coder namespace.
+  nodeSelector:
+    karpenter.sh/nodepool: coder-control-plane
+  tolerations:
+    - key: coder.com/node-pool
+      operator: Equal
+      value: coder-control-plane
+      effect: NoSchedule
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: coder
+          app.kubernetes.io/instance: coder
+  # Auto Mode doesn't move coderd for consolidation or drift; node expiry
+  # still replaces nodes, one replica at a time (PodDisruptionBudget below).
+  podAnnotations:
+    karpenter.sh/do-not-disrupt: "true"
+
+  # Fixed size (requests = limits). Coder Agents runs chat loops in coderd.
+  resources:
+    limits:
+      cpu: 2000m
+      memory: 4096Mi
+    requests:
+      cpu: 2000m
+      memory: 4096Mi
+
+  service:
+    enable: true
+    type: LoadBalancer
+    # EKS Auto Mode NLB: internal, private subnets, no public IPs. CloudFront
+    # reaches it through a CloudFront VPC origin; coder-deploy.sh sets
+    # spec.loadBalancerSourceRanges to the CloudFront origin-facing ranges.
+    loadBalancerClass: eks.amazonaws.com/nlb
+    sessionAffinity: None
+    externalTrafficPolicy: Local
+    annotations:
+      service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+      service.beta.kubernetes.io/aws-load-balancer-subnets: "AIDLC_LB_SUBNETS"
+      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+      service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: "deregistration_delay.timeout_seconds=60"
+      service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: "Name=AIDLC_CLUSTER_NAME-coder,aidlc:cluster=AIDLC_CLUSTER_NAME"
+
+  serviceAccount:
+    # No workspace permissions in the coder namespace; coderd manages
+    # workspaces in coder-ws through a namespaced Role the chart creates.
+    workspacePerms: false
+    enableDeployments: false
+    workspaceNamespaces:
+      - name: coder-ws
+        workspacePerms: true
+        enableDeployments: true
+
+extraTemplates:
+  - |
+    apiVersion: policy/v1
+    kind: PodDisruptionBudget
+    metadata:
+      name: coder
+      namespace: {{ .Release.Namespace }}
+    spec:
+      maxUnavailable: 1
+      selector:
+        matchLabels:
+          app.kubernetes.io/name: coder
+          app.kubernetes.io/instance: {{ .Release.Name }}

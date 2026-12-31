@@ -1,0 +1,95 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Test only: builds the CE deployment image (coder/packages
+  aws-eks/codebuild-image) for a Coder version that is not yet on ECR Public
+  and pushes it to a private ECR repository in this account. Delete when
+  public.ecr.aws/v1u7c9b4/coder-codebuild:<version> exists.
+
+Parameters:
+  CoderVersion:
+    Type: String
+    Default: 2.40.4
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+  PackagesRepo:
+    Type: String
+    Default: https://github.com/greg-the-coder/packages-coder.git
+  PackagesCommit:
+    Type: String
+    Default: 434cb583e5d23132e960eede1bda0617a99e3f1a
+    AllowedPattern: '^[0-9a-f]{40}$'
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Delete
+    Properties:
+      RepositoryName: aidlc-test/coder-codebuild
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt Repository.Arn
+
+  Build:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub ${AWS::StackName}
+      ServiceRole: !GetAtt BuildRole.Arn
+      Artifacts: { Type: NO_ARTIFACTS }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - { Name: CODER_VERSION, Value: !Ref CoderVersion }
+          - { Name: PACKAGES_REPO, Value: !Ref PackagesRepo }
+          - { Name: PACKAGES_COMMIT, Value: !Ref PackagesCommit }
+          - { Name: IMAGE_URI, Value: !GetAtt Repository.RepositoryUri }
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            build:
+              commands:
+                - set -euo pipefail
+                - git clone -q "${PACKAGES_REPO}" packages && git -C packages checkout -q "${PACKAGES_COMMIT}"
+                - aws ecr get-login-password | docker login -u AWS --password-stdin "${IMAGE_URI%%/*}"
+                - docker build --build-arg CODER_VERSION="${CODER_VERSION}" -t "${IMAGE_URI}:${CODER_VERSION}" packages/aws-eks/codebuild-image
+                - docker run --rm "${IMAGE_URI}:${CODER_VERSION}" bash -c 'coder version && terraform version && helm version --short && kubectl version --client'
+                - docker push "${IMAGE_URI}:${CODER_VERSION}"
+
+Outputs:
+  ImageRepository:
+    Value: !GetAtt Repository.RepositoryUri

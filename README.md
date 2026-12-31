@@ -254,103 +254,55 @@ Serverless, CloudWatch), which AWS now supersedes with the Agent Toolkit.
 
 ## Prerequisites
 
-- AWS account with permissions to create EKS, VPC, Aurora, CloudFront, EFS, ECR, CodeBuild, IAM, Lambda, and Secrets Manager resources
-- AWS CLI configured
-- Sufficient quotas for EKS, Aurora PostgreSQL, CloudFront, and VPC resources (NAT Gateways, EIPs)
-- Amazon Bedrock model access enabled in **us-east-1** for the configured Claude and Mistral models
-- Deploy the [image pipeline stack](#step-1-build-workspace-images-codebuild_image_pipelineyaml) **before** the core stack (see [Deployment](#deployment))
+- An AWS account with permissions to create VPC, EKS, Aurora, CloudFront, ECR, CodeBuild, IAM, Lambda, KMS, S3, SSM and Secrets Manager resources (`CAPABILITY_NAMED_IAM`).
+- Region `us-east-1`, `us-east-2` or `us-west-2`.
+- Per environment: 1 VPC, 2 Elastic IPs and 1 NAT gateway in the Region. Default quotas (5 VPCs, 5 EIPs) leave room for two environments per Region if the account has nothing else.
+- A Coder Premium license (optional: without one, coderd runs a single replica with Community Edition features).
 
 ## Deployment
 
-Deployment is a **two-stack** process. The image pipeline stack must be deployed **first** —
-it builds the container images the Fargate workspaces run on and publishes them to ECR. The
-core Coder stack then references those images by URI, so it depends on the pipeline having
-run successfully.
+One CloudFormation stack per environment, [`infrastructure/aidlc-platform.yaml`](./infrastructure/aidlc-platform.yaml). Stack create, update and delete run unattended: a CodeBuild job checks out this repository at `RepositoryCommit` and runs [`deploy/coder-deploy.sh`](./deploy/coder-deploy.sh), and a second CodeBuild project builds the workspace images from [`images/`](./images) in parallel with the cluster.
 
+| What | How |
+| --- | --- |
+| Network | VPC `10.<EnvironmentIndex>.0.0/16`, two private subnets, one regional NAT gateway (fixed outbound IPs, `NatGatewayPublicIps` output), no public subnets |
+| Cluster | EKS Auto Mode `aidlc-<EnvironmentName>` owned by CloudFormation (access entries, Pod Identity, control plane logs) |
+| Database | Aurora PostgreSQL 17 Serverless v2, IAM authentication, optional reader in the second zone, final snapshot on delete |
+| Coder | Helm chart `CoderVersion` (default 2.40.4), `ControlPlaneReplicas` replicas across both zones with a license, first admin created by the job, license applied from Secrets Manager |
+| Access | CloudFront → VPC origin → internal NLB (restricted to CloudFront's origin-facing ranges) |
+| Images | ECR `aidlc-<EnvironmentName>/coder-workspace-*`, tagged with `RepositoryCommit` |
+
+The template is larger than 51,200 bytes, so deploy it from S3:
+
+```bash
+aws cloudformation deploy \
+  --region us-east-2 \
+  --stack-name aidlc-prod \
+  --template-file infrastructure/aidlc-platform.yaml \
+  --s3-bucket <staging bucket in the same Region> \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+    EnvironmentName=prod EnvironmentIndex=40 \
+    CoderAdminEmail=admin@example.com \
+    RepositoryCommit=$(git rev-parse HEAD) \
+    CoderLicense="$(cat license.jwt)"
 ```
-codebuild_image_pipeline.yaml   ->   builds & pushes ECR images   ->   coder_deployment.yaml
-     (Step 1, run first)               (coder-workspace-*:latest)          (Step 2)
-```
 
-### Step 1: Build workspace images (`codebuild_image_pipeline.yaml`)
+`RepositoryCommit` must be pushed to `RepositoryUrl`. The deployment job runs in `<DeployImageRepository>:<CoderVersion>` (default `public.ecr.aws/v1u7c9b4/coder-codebuild`); for a private copy in this account's ECR, set `DeployImagePullCredentials=SERVICE_ROLE`.
 
-This stack creates three ECR repositories, a CodeBuild project, and a Lambda-backed custom
-resource that runs the build automatically on stack create. It builds and pushes the images
-used by the Fargate templates:
+Creating a stack takes about 30 minutes. Progress is in the CloudFormation **Events** tab and the `/aidlc/<EnvironmentName>/deploy` log group.
 
-| ECR repository | Built from | Used by template |
-|----------------|------------|------------------|
-| `<EKSClusterName>/coder-workspace-claude-code` | [`images/coder-workspace-claude-code/`](./images/coder-workspace-claude-code) | `awshp-k8s-base-claudecode`, `awshp-k8s-base-codex` |
-| `<EKSClusterName>/coder-workspace-kiro-cli` | [`images/coder-workspace-kiro-cli/`](./images/coder-workspace-kiro-cli) | `awshp-k8s-base-kirocli` |
-| `<EKSClusterName>/coder-workspace-challenge` | [`images/coder-workspace-challenge/`](./images/coder-workspace-challenge) | `awshp-k8s-challenge-agent` |
+### Updates
 
-1. Create a stack from
-   [`infrastructure/codebuild_image_pipeline.yaml`](./infrastructure/codebuild_image_pipeline.yaml).
-2. Set parameters:
-   - `EKSClusterName` — **must match** the value you will use for the core stack (default
-     `coder-aws-cluster`); the ECR repository names are derived from it.
-   - `GitRepoURL` — repository containing the `images/` Dockerfiles (default is this repo).
-   - `GitBranch` — branch to build from (default `main`).
-3. Acknowledge IAM resource creation and create the stack.
-4. The custom resource starts the CodeBuild job automatically and waits for it to finish.
-   Confirm success in the **CodeBuild** console (project `<EKSClusterName>-workspace-image-build`)
-   and verify each ECR repository has a `latest` image before continuing.
+Update the stack with new parameter values:
 
-> **Important:** Deploy this stack in the **same AWS account and Region** as the core stack,
-> and use the **same `EKSClusterName`**. The core stack builds the image URIs by convention
-> (`<account>.dkr.ecr.<region>.amazonaws.com/<EKSClusterName>/coder-workspace-*:latest`); if
-> the repositories are missing or empty, workspaces will fail to start with image-pull errors.
->
-> To rebuild images later (e.g., after changing a Dockerfile), start the
-> `<EKSClusterName>-workspace-image-build` CodeBuild project again — no stack update needed.
-
-### Step 2: Deploy Coder (`coder_deployment.yaml`)
-
-1. Open the AWS CloudFormation console and create a stack from
-   [`infrastructure/coder_deployment.yaml`](./infrastructure/coder_deployment.yaml).
-
-   > **Deploying from the CLI?** `coder_deployment.yaml` is larger than CloudFormation's
-   > **51,200-byte inline limit**, so `aws cloudformation create-stack --template-body
-   > file://...` will fail with *"Member must have length less than or equal to 51200"*.
-   > Upload the template to S3 and use `--template-url` instead:
-   >
-   > ```bash
-   > aws s3 cp infrastructure/coder_deployment.yaml s3://<your-bucket>/coder_deployment.yaml
-   > aws cloudformation create-stack --stack-name <name> \
-   >   --template-url https://<your-bucket>.s3.<region>.amazonaws.com/coder_deployment.yaml \
-   >   --parameters ... --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM --region <region>
-   > ```
-   >
-   > The **console** "upload a template file" option and the **install wizard** both stage
-   > the template to S3 automatically, so they are unaffected.
-2. Set the required parameters:
-   - `CoderAdminEmail`, `CoderAdminUser`, `CoderAdminPassword`, `CoderAdminName`
-3. Optional parameters (defaults shown):
-   - `EKSClusterName` (`coder-aws-cluster`) — **use the same value as Step 1**,
-     `KubernetesVersion` (`1.35`), `CoderVersion` (`2.37.0`),
-     `CoderLicenseKey` (empty by default — supply a **Coder Premium** license JWT to enable
-     premium features such as HA/multi-replica `coderd`; it is applied automatically at
-     deploy via `coder licenses add`), `CoderGitOpsTemplateRepoURL`, `RetryFlag` (`False`)
-4. Acknowledge IAM resource creation and create the stack (~30–45 minutes).
-
-The stack provisions networking, Aurora PostgreSQL, the EKS cluster (Auto Mode + Fargate
-profile + EC2 Spot NodePool), EFS storage, installs Coder via Helm, applies the Premium
-license (if provided), configures CloudFront, deploys templates (pointing at the ECR images
-from Step 1), and configures Coder Agents providers/models.
-
-Monitor progress in the CloudFormation **Events** tab and the CodeBuild logs
-(`/aws/codebuild/CodeBuild-<StackName>`).
+- `CoderVersion`: patch releases roll replica by replica; a minor upgrade snapshots Aurora, stops coderd, runs the migrations and starts again (a few minutes of downtime). Downgrades are refused.
+- `KubernetesVersion`: CloudFormation upgrades the cluster one minor version at a time.
+- `RepositoryCommit`: rebuilds the images and re-runs the deployment job from that commit.
 
 ### Access
 
-When the stack completes, use these CloudFormation **Outputs**:
-
-- `CoderURL` — CloudFront URL for the Coder dashboard
-- `CoderAdminEmail` / `CoderAdminPassword` (also in Secrets Manager via
-  `CoderAdminPasswordSecretArn`)
-- `CoderSessionTokenSecretArn` — API token secret
-
-Log in at `CoderURL`, then create a workspace from one of the templates.
+Stack outputs: `CoderURL`, `CoderAdminUsername` and `CoderAdminPasswordSecretArn` (the first admin's password in Secrets Manager). For `kubectl`, set `ClusterAdminPrincipalArn` and run the `KubeconfigCommand` output.
 
 ## GitOps Workflow
 
@@ -388,7 +340,7 @@ terraform apply -auto-approve
   to go through an EFS **access point** and denies direct filesystem-root and
   `ClientRootAccess` mounts, so a workspace cannot bypass its own access point to
   reach the shared root (see [EFS access isolation](#efs-access-isolation)).
-- **ECR** — three `coder-workspace-*` repositories holding the Fargate workspace images built by the [image pipeline stack](#step-1-build-workspace-images-codebuild_image_pipelineyaml)
+- **ECR** — `aidlc-<EnvironmentName>/coder-workspace-*` repositories holding the workspace images built by the stack's image build
 - **Secrets Manager** — admin password, session token, Amazon Bedrock API key
 - **IAM** — `<cluster>-workshop-user` workspace role (Bedrock, S3, Secrets Manager, EKS, EFS, etc.), where `<cluster>` is `EKSClusterName` so multiple environments can coexist in one account
 
@@ -437,7 +389,7 @@ filesystem; validate on a dedicated test filesystem first when possible.
 
 | Symptom | Checks |
 |---------|--------|
-| Stack creation fails | CodeBuild logs `/aws/codebuild/CodeBuild-<StackName>`; service quotas; IAM permissions |
+| Stack creation fails | `/aidlc/<EnvironmentName>/deploy` and `/aidlc/<EnvironmentName>/image-build` log groups; VPC and EIP quotas |
 | Cannot reach `CoderURL` | CloudFront status is `Deployed`; NLB target health; `kubectl get pods -n coder` |
 | Workspace won't start | Fargate profile is `ACTIVE`; `kubectl get sc` shows `efs-static`; EFS mount targets healthy; `kubectl get pvc -n coder-ws` |
 | Spot-lane workspace stuck `Pending` | `kubectl get nodepool coder-ws-spot`; confirm EKS Auto Mode can launch Spot capacity in the AZs; pod carries the `coder.workspace/lane=spot` toleration; Spot capacity available for the requested instance types |
@@ -446,10 +398,7 @@ filesystem; validate on a dedicated test filesystem first when possible.
 
 ## Cleanup
 
-1. Delete all Coder workspaces from the UI.
-2. Delete the CloudFormation stack.
-3. Manually remove any retained resources (CloudFront distribution, logging S3 buckets, EKS
-   cluster, Aurora cluster, EFS file system) if they were not auto-deleted.
+Delete the stack. The teardown job removes the load balancer, workspace volumes, CloudFront VPC origin and Terraform state; CloudFormation deletes everything else. It keeps a final Aurora snapshot (`aidlc-<EnvironmentName>-aurora` snapshot) and the CloudFront access log bucket (objects expire after 90 days).
 
 ## Resources
 

@@ -1,0 +1,1879 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Coder Premium AI-DLC demo platform, one environment: VPC with private
+  subnets and a regional NAT gateway, EKS Auto Mode cluster, Aurora
+  PostgreSQL Serverless v2 with IAM authentication, CloudFront through a VPC
+  origin to an internal NLB, workspace image builds, and Coder Premium in high
+  availability. Stack create, update and delete run the deployment job in
+  CodeBuild from this repository at a pinned commit.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Environment
+        Parameters:
+          - EnvironmentName
+          - EnvironmentIndex
+      - Label:
+          default: Coder
+        Parameters:
+          - CoderVersion
+          - CoderLicense
+          - ControlPlaneReplicas
+          - CoderAdminEmail
+          - CoderAdminUsername
+      - Label:
+          default: Amazon EKS
+        Parameters:
+          - KubernetesVersion
+          - ClusterAdminPrincipalArn
+      - Label:
+          default: Database
+        Parameters:
+          - DatabaseMaxCapacity
+          - DatabaseHighAvailability
+      - Label:
+          default: Deployment
+        Parameters:
+          - RepositoryUrl
+          - RepositoryCommit
+          - DeployImageRepository
+          - DeployImagePullCredentials
+          - DeploymentTimeoutSeconds
+          - LogRetentionInDays
+    ParameterLabels:
+      EnvironmentName:
+        default: Environment name
+      EnvironmentIndex:
+        default: Environment index (VPC 10.<index>.0.0/16)
+      CoderVersion:
+        default: Coder version
+      CoderLicense:
+        default: Coder Premium license
+      ControlPlaneReplicas:
+        default: coderd replicas
+      CoderAdminEmail:
+        default: First admin email
+      CoderAdminUsername:
+        default: First admin username
+      KubernetesVersion:
+        default: Kubernetes version
+      ClusterAdminPrincipalArn:
+        default: Cluster admin IAM principal
+      DatabaseMaxCapacity:
+        default: Aurora maximum capacity (ACUs)
+      DatabaseHighAvailability:
+        default: Aurora reader in the second Availability Zone
+      RepositoryUrl:
+        default: Platform repository
+      RepositoryCommit:
+        default: Platform repository commit
+      DeployImageRepository:
+        default: Deployment image repository
+      DeployImagePullCredentials:
+        default: Deployment image pull credentials
+      DeploymentTimeoutSeconds:
+        default: Deployment timeout (seconds)
+      LogRetentionInDays:
+        default: Log retention (days)
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Description: >-
+      Short environment name, for example prod or stage. It prefixes every
+      named resource (cluster aidlc-<name>, IAM roles aidlc-<name>-*), so it
+      must be unique in the account.
+    AllowedPattern: '^[a-z][a-z0-9]{0,9}$'
+    ConstraintDescription: 1-10 lowercase letters and digits, starting with a letter.
+
+  EnvironmentIndex:
+    Type: Number
+    Description: >-
+      Second octet of the environment's VPC CIDR (10.<index>.0.0/16). Give
+      each environment its own index so they can be peered later.
+    Default: 40
+    MinValue: 0
+    MaxValue: 255
+
+  CoderVersion:
+    Type: String
+    Description: >-
+      Coder release to install (Helm chart version). Updating the stack with
+      a later version upgrades Coder; a minor upgrade takes a database
+      snapshot and has a few minutes of downtime. Downgrades are refused.
+    Default: 2.40.4
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    ConstraintDescription: A Coder release such as 2.40.4.
+
+  CoderLicense:
+    Type: String
+    Description: >-
+      Coder Premium license (JWT). Stored in Secrets Manager and applied to
+      the deployment. Without a license, coderd runs one replica with
+      Community Edition features.
+    Default: ''
+    NoEcho: true
+
+  ControlPlaneReplicas:
+    Type: Number
+    Description: >-
+      coderd replicas when a license is set, spread across the two
+      Availability Zones.
+    Default: 2
+    AllowedValues: [1, 2, 3]
+
+  CoderAdminEmail:
+    Type: String
+    Description: Email of the first Coder admin (Owner).
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: An email address.
+
+  CoderAdminUsername:
+    Type: String
+    Description: Username of the first Coder admin.
+    Default: admin
+    AllowedPattern: '^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,30}[a-zA-Z0-9])?$'
+    ConstraintDescription: 1-32 letters, digits and hyphens, not starting or ending with a hyphen.
+
+  KubernetesVersion:
+    Type: String
+    Description: >-
+      EKS Kubernetes version (1.36 or later, for EC2 Nitro Sandboxes and
+      MutatingAdmissionPolicy). Updating the stack upgrades the cluster one
+      minor version at a time.
+    Default: '1.37'
+    AllowedValues: ['1.36', '1.37']
+
+  ClusterAdminPrincipalArn:
+    Type: String
+    Description: >-
+      Optional IAM role or user ARN that gets EKS cluster admin access
+      (kubectl). Leave empty for none.
+    Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:iam::[0-9]{12}:(role|user)/.+$'
+    ConstraintDescription: Empty, or an IAM role or user ARN.
+
+  DatabaseMaxCapacity:
+    Type: Number
+    Description: Aurora Serverless v2 maximum capacity in ACUs (minimum is 0.5).
+    Default: 8
+    AllowedValues: [2, 4, 8, 16, 32, 64]
+
+  DatabaseHighAvailability:
+    Type: String
+    Description: >-
+      Add an Aurora reader in the second Availability Zone as the failover
+      target.
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+
+  RepositoryUrl:
+    Type: String
+    Description: >-
+      HTTPS URL of this repository. The deployment job and the image build
+      clone it at RepositoryCommit.
+    Default: https://github.com/greg-the-coder/partner-ai-dlc-gitops.git
+    AllowedPattern: '^https://[^\s]+\.git$'
+
+  RepositoryCommit:
+    Type: String
+    Description: >-
+      Full commit SHA of RepositoryUrl to deploy. Changing it on a stack
+      update re-runs the image build and the deployment job.
+    AllowedPattern: '^[0-9a-f]{40}$'
+    ConstraintDescription: A full 40-character commit SHA.
+
+  DeployImageRepository:
+    Type: String
+    Description: >-
+      Image repository for the CodeBuild deployment job; the tag is the
+      Coder version. Each tag bundles that version's Coder CLI and Terraform
+      with the AWS CLI, kubectl and Helm.
+    Default: public.ecr.aws/v1u7c9b4/coder-codebuild
+    AllowedPattern: '^[a-z0-9.-]+(/[a-z0-9._-]+)+$'
+
+  DeployImagePullCredentials:
+    Type: String
+    Description: >-
+      CODEBUILD for a public image, SERVICE_ROLE for a private Amazon ECR
+      repository in this account.
+    Default: CODEBUILD
+    AllowedValues: [CODEBUILD, SERVICE_ROLE]
+
+  DeploymentTimeoutSeconds:
+    Type: Number
+    Description: How long stack creation waits for the deployment job.
+    Default: 5400
+    MinValue: 1800
+    MaxValue: 7200
+
+  LogRetentionInDays:
+    Type: Number
+    Description: Retention of the stack's CloudWatch log groups.
+    Default: 30
+    AllowedValues: [7, 14, 30, 60, 90, 180, 365]
+
+Rules:
+  SupportedRegion:
+    Assertions:
+      - Assert: !Contains [[us-east-1, us-east-2, us-west-2], !Ref AWS::Region]
+        AssertDescription: The platform supports us-east-1, us-east-2 and us-west-2.
+
+Conditions:
+  HasLicense: !Not [!Equals [!Ref CoderLicense, '']]
+  HasClusterAdmin: !Not [!Equals [!Ref ClusterAdminPrincipalArn, '']]
+  DatabaseHighAvailabilityEnabled: !Equals [!Ref DatabaseHighAvailability, 'true']
+  PrivateDeployImage: !Equals [!Ref DeployImagePullCredentials, SERVICE_ROLE]
+
+Resources:
+  ################## Encryption and secrets #################
+
+  KmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: !Sub 'aidlc-${EnvironmentName}: EKS secrets, EBS volumes and CodeBuild'
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableIAMPolicies
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: kms:*
+            Resource: '*'
+          # EKS Auto Mode creates and attaches encrypted EBS volumes as the
+          # cluster role. Without these statements EC2 deletes each new
+          # volume right after creating it (InvalidVolume.NotFound).
+          - Sid: AutoModeEbs
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt ClusterRole.Arn
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: '*'
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub 'ec2.${AWS::Region}.amazonaws.com'
+                kms:CallerAccount: !Ref AWS::AccountId
+          - Sid: AutoModeEbsGrants
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt ClusterRole.Arn
+            Action: kms:CreateGrant
+            Resource: '*'
+            Condition:
+              Bool:
+                kms:GrantIsForAWSResource: 'true'
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  KmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/aidlc-${EnvironmentName}'
+      TargetKeyId: !Ref KmsKey
+
+  # Secret names end in the first block of the stack ID, so a new stack for
+  # the same environment doesn't collide with a secret still pending
+  # deletion.
+  AdminPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub
+        - 'aidlc/${EnvironmentName}/coder-admin-password-${Suffix}'
+        - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+      Description: !Sub 'Password of the first Coder admin (${CoderAdminUsername}) in aidlc-${EnvironmentName}'
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+        RequireEachIncludedType: true
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  LicenseSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasLicense
+    Properties:
+      Name: !Sub
+        - 'aidlc/${EnvironmentName}/coder-license-${Suffix}'
+        - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+      Description: !Sub 'Coder Premium license for aidlc-${EnvironmentName}'
+      SecretString: !Ref CoderLicense
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  ################## IAM #################
+
+  # EKS cluster role for Auto Mode.
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-eks-cluster'
+      Description: !Sub 'aidlc-${EnvironmentName} EKS Auto Mode cluster'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSComputePolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSBlockStoragePolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSLoadBalancingPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSNetworkingPolicy'
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # EKS Auto Mode node role.
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-eks-node'
+      Description: !Sub 'aidlc-${EnvironmentName} EKS Auto Mode nodes'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonElasticContainerRegistryPublicReadOnly'
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # coderd (namespace coder, service account coder) through EKS Pod
+  # Identity: connects to Aurora as the coder_iam database role.
+  CoderServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-coderd'
+      Description: !Sub 'aidlc-${EnvironmentName} coderd'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:RequestTag/eks-cluster-name: !Sub 'aidlc-${EnvironmentName}'
+                aws:RequestTag/kubernetes-namespace: coder
+                aws:RequestTag/kubernetes-service-account: coder
+      Policies:
+        - PolicyName: database
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DatabaseIamAuth
+                Effect: Allow
+                Action: rds-db:connect
+                Resource: !Sub 'arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${AuroraCluster.DBClusterResourceId}/coder_iam'
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # Workspace pods (namespace coder-ws, service account coder-ws) through
+  # EKS Pod Identity. No permissions yet.
+  WorkspaceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-workspace'
+      Description: !Sub 'aidlc-${EnvironmentName} workspaces'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:RequestTag/eks-cluster-name: !Sub 'aidlc-${EnvironmentName}'
+                aws:RequestTag/kubernetes-namespace: coder-ws
+                aws:RequestTag/kubernetes-service-account: coder-ws
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # The CodeBuild deployment job. CloudFormation owns the cluster, its
+  # access entries and Pod Identity associations, so the job only needs
+  # Kubernetes access (an access entry) and the stack's own resources. It
+  # has no IAM or EC2 write permissions.
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-deploy'
+      Description: !Sub 'aidlc-${EnvironmentName} deployment job'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/aidlc-${EnvironmentName}-deploy'
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: BuildLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt DeployLogGroup.Arn
+              - Sid: Cluster
+                Effect: Allow
+                Action: eks:DescribeCluster
+                Resource: !GetAtt Cluster.Arn
+              - Sid: LoadBalancerRead
+                Effect: Allow
+                Action: elasticloadbalancing:DescribeLoadBalancers
+                Resource: '*'
+              - Sid: CloudFrontPrefixList
+                Effect: Allow
+                Action:
+                  - ec2:DescribeManagedPrefixLists
+                  - ec2:GetManagedPrefixListEntries
+                Resource: '*'
+              - Sid: Secrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref AdminPasswordSecret
+                  - !GetAtt AuroraCluster.MasterUserSecret.SecretArn
+                  - !If [HasLicense, !Ref LicenseSecret, !Ref AWS::NoValue]
+              - Sid: Kms
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:DescribeKey
+                  - kms:Encrypt
+                  - kms:GenerateDataKey*
+                  - kms:ReEncrypt*
+                Resource: !GetAtt KmsKey.Arn
+              - Sid: DeploymentParameters
+                Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                  - ssm:DeleteParameters
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/aidlc/${EnvironmentName}/*'
+              # Snapshot before a Coder minor upgrade (database migrations).
+              - Sid: DatabaseSnapshot
+                Effect: Allow
+                Action:
+                  - rds:CreateDBClusterSnapshot
+                  - rds:AddTagsToResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:aidlc-${EnvironmentName}-aurora'
+                  - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster-snapshot:aidlc-${EnvironmentName}-*'
+              - Sid: DatabaseSnapshotRead
+                Effect: Allow
+                Action: rds:DescribeDBClusterSnapshots
+                Resource: '*'
+              - Sid: ImageBuild
+                Effect: Allow
+                Action: codebuild:BatchGetBuilds
+                Resource: !GetAtt ImageBuildProject.Arn
+              - Sid: TerraformState
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketVersions
+                Resource: !GetAtt TerraformStateBucket.Arn
+              - Sid: TerraformStateObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub '${TerraformStateBucket.Arn}/*'
+              - Sid: CloudFront
+                Effect: Allow
+                Action:
+                  - cloudfront:GetDistribution
+                  - cloudfront:GetDistributionConfig
+                  - cloudfront:UpdateDistribution
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+              # The CloudFront VPC origin for the internal NLB: created only
+              # with this stack's aidlc:stack tag, and managed only when it
+              # carries it.
+              - Sid: CloudFrontVpcOriginCreate
+                Effect: Allow
+                Action: cloudfront:CreateVpcOrigin
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/aidlc:stack: !Ref AWS::StackName
+              - Sid: CloudFrontVpcOriginTag
+                Effect: Allow
+                Action: cloudfront:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:vpcorigin/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/aidlc:stack: !Ref AWS::StackName
+              - Sid: CloudFrontVpcOriginList
+                Effect: Allow
+                Action: cloudfront:ListVpcOrigins
+                Resource: '*'
+              - Sid: CloudFrontVpcOriginManage
+                Effect: Allow
+                Action:
+                  - cloudfront:GetVpcOrigin
+                  - cloudfront:UpdateVpcOrigin
+                  - cloudfront:DeleteVpcOrigin
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:vpcorigin/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/aidlc:stack: !Ref AWS::StackName
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName: vpcorigin.cloudfront.amazonaws.com
+        - !If
+          - PrivateDeployImage
+          - PolicyName: deploy-image
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: ecr:GetAuthorizationToken
+                  Resource: '*'
+                - Effect: Allow
+                  Action:
+                    - ecr:BatchCheckLayerAvailability
+                    - ecr:BatchGetImage
+                    - ecr:GetDownloadUrlForLayer
+                  Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*'
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # The CodeBuild workspace image build: pushes to this environment's ECR
+  # repositories only.
+  ImageBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-image-build'
+      Description: !Sub 'aidlc-${EnvironmentName} workspace image build'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: image-build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ImageBuildLogGroup.Arn
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/aidlc-${EnvironmentName}/*'
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey*
+                Resource: !GetAtt KmsKey.Arn
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  ################## Logs #################
+
+  # Every log group has a retention period and is deleted with the stack.
+  # Writers can't create log groups, so a deleted group isn't recreated.
+  DeployLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aidlc/${EnvironmentName}/deploy'
+      RetentionInDays: !Ref LogRetentionInDays
+
+  ImageBuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aidlc/${EnvironmentName}/image-build'
+      RetentionInDays: !Ref LogRetentionInDays
+
+  FunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aidlc/${EnvironmentName}/functions'
+      RetentionInDays: !Ref LogRetentionInDays
+
+  # EKS writes control plane logs here; created first so it has a retention
+  # period and is deleted after the cluster.
+  ClusterLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/eks/aidlc-${EnvironmentName}/cluster'
+      RetentionInDays: !Ref LogRetentionInDays
+
+  # Shared by the stack's Lambda functions.
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-${EnvironmentName}-functions'
+      Description: !Sub 'aidlc-${EnvironmentName} custom resource functions'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: functions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt FunctionLogGroup.Arn
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeAvailabilityZones
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeSecurityGroups
+                  - rds:DescribeDBInstances
+                Resource: '*'
+              # Teardown: leftover security groups and detached network
+              # interfaces in this stack's VPC only.
+              - Effect: Allow
+                Action:
+                  - ec2:DeleteNetworkInterface
+                  - ec2:DeleteSecurityGroup
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupIngress
+                Resource: '*'
+                Condition:
+                  ArnEquals:
+                    ec2:Vpc: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${Vpc}'
+              - Effect: Allow
+                Action:
+                  - codebuild:BatchGetBuilds
+                  - codebuild:ListBuildsForProject
+                  - codebuild:StartBuild
+                  - codebuild:StopBuild
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/aidlc-${EnvironmentName}-deploy'
+                  - !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/aidlc-${EnvironmentName}-images'
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  ################## VPC #################
+
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Sub '10.${EnvironmentIndex}.0.0/16'
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref Vpc
+
+  # Picks two Availability Zones, skipping zone IDs that EKS or CloudFront
+  # VPC origins don't support (use1-az3 in us-east-1). Also places the
+  # Aurora reader in the zone the writer isn't in.
+  AvailabilityZoneSelectorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'aidlc-${EnvironmentName}-az-selector'
+      Description: !Sub 'Selects supported Availability Zones for aidlc-${EnvironmentName}'
+      Handler: index.handler
+      Role: !GetAtt FunctionRole.Arn
+      Runtime: python3.13
+      Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref FunctionLogGroup
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import urllib.request
+
+          import boto3
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+
+          def respond(event, context, status, data=None, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or f"See CloudWatch log stream {context.log_stream_name}",
+                  "PhysicalResourceId": event.get("PhysicalResourceId") or event["LogicalResourceId"],
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data or {},
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] == "Delete":
+                      respond(event, context, "SUCCESS")
+                      return
+                  props = event["ResourceProperties"]
+                  if "WriterInstanceId" in props:
+                      writer = boto3.client("rds").describe_db_instances(
+                          DBInstanceIdentifier=props["WriterInstanceId"])["DBInstances"][0]["AvailabilityZone"]
+                      other = [z for z in props["Zones"] if z != writer]
+                      log.info("Writer is in %s; reader goes to %s", writer, other)
+                      respond(event, context, "SUCCESS", {"Zone": other[0]})
+                      return
+                  excluded = set(props["ExcludedZoneIds"])
+                  zones = boto3.client("ec2").describe_availability_zones(Filters=[
+                      {"Name": "zone-type", "Values": ["availability-zone"]},
+                      {"Name": "state", "Values": ["available"]},
+                  ])["AvailabilityZones"]
+                  names = sorted(z["ZoneName"] for z in zones
+                                 if z["OptInStatus"] == "opt-in-not-required"
+                                 and z["ZoneId"] not in excluded)
+                  log.info("Supported Availability Zones: %s", names)
+                  if len(names) < 2:
+                      raise RuntimeError(f"Need two supported Availability Zones, found {names}")
+                  respond(event, context, "SUCCESS", {"Zone1": names[0], "Zone2": names[1]})
+              except Exception as e:
+                  log.exception("Request failed")
+                  respond(event, context, "FAILED", reason=str(e)[:500])
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  AvailabilityZones:
+    Type: Custom::AvailabilityZones
+    Properties:
+      ServiceToken: !GetAtt AvailabilityZoneSelectorFunction.Arn
+      ExcludedZoneIds:
+        - use1-az3
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !GetAtt AvailabilityZones.Zone1
+      CidrBlock: !Select [0, !Cidr [!GetAtt Vpc.CidrBlock, 4, 14]]
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}-private-1'
+        - Key: kubernetes.io/role/internal-elb
+          Value: '1'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !GetAtt AvailabilityZones.Zone2
+      CidrBlock: !Select [1, !Cidr [!GetAtt Vpc.CidrBlock, 4, 14]]
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}-private-2'
+        - Key: kubernetes.io/role/internal-elb
+          Value: '1'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # One regional NAT gateway in manual mode with one Elastic IP per zone,
+  # so outbound addresses are fixed for the life of the stack. It needs no
+  # public subnet.
+  NatGatewayEIP1:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}-nat-1'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  NatGatewayEIP2:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}-nat-2'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      AvailabilityMode: regional
+      ConnectivityType: public
+      VpcId: !Ref Vpc
+      AvailabilityZoneAddresses:
+        - AvailabilityZone: !GetAtt AvailabilityZones.Zone1
+          AllocationIds:
+            - !GetAtt NatGatewayEIP1.AllocationId
+        - AvailabilityZone: !GetAtt AvailabilityZones.Zone2
+          AllocationIds:
+            - !GetAtt NatGatewayEIP2.AllocationId
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}-private'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet1
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet2
+
+  # On stack deletion this runs after the EKS cluster is deleted and before
+  # the subnets and VPC: it removes security groups and detached network
+  # interfaces that EKS Auto Mode or its load balancers left in the VPC.
+  NetworkCleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'aidlc-${EnvironmentName}-network-cleanup'
+      Description: !Sub 'Removes leftover security groups and network interfaces in aidlc-${EnvironmentName}'
+      Handler: index.handler
+      Role: !GetAtt FunctionRole.Arn
+      Runtime: python3.13
+      Timeout: 900
+      LoggingConfig:
+        LogGroup: !Ref FunctionLogGroup
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import time
+          import urllib.request
+
+          import boto3
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          ec2 = boto3.client("ec2")
+
+
+          def respond(event, context, status, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or f"See CloudWatch log stream {context.log_stream_name}",
+                  "PhysicalResourceId": event.get("PhysicalResourceId") or event["LogicalResourceId"],
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          def cleanup(vpc, preserved, deadline):
+              vpc_filter = [{"Name": "vpc-id", "Values": [vpc]}]
+              groups = [g for g in ec2.describe_security_groups(Filters=vpc_filter)["SecurityGroups"]
+                        if g["GroupName"] != "default" and g["GroupId"] not in preserved]
+              # Rules first: groups that reference each other can't be deleted.
+              for g in groups:
+                  if g["IpPermissions"]:
+                      ec2.revoke_security_group_ingress(GroupId=g["GroupId"], IpPermissions=g["IpPermissions"])
+                  if g["IpPermissionsEgress"]:
+                      ec2.revoke_security_group_egress(GroupId=g["GroupId"], IpPermissions=g["IpPermissionsEgress"])
+              for eni in ec2.describe_network_interfaces(
+                      Filters=vpc_filter + [{"Name": "status", "Values": ["available"]}])["NetworkInterfaces"]:
+                  log.info("Deleting detached network interface %s", eni["NetworkInterfaceId"])
+                  ec2.delete_network_interface(NetworkInterfaceId=eni["NetworkInterfaceId"])
+              remaining = [g["GroupId"] for g in groups]
+              while remaining and time.time() < deadline:
+                  for group in list(remaining):
+                      try:
+                          ec2.delete_security_group(GroupId=group)
+                          log.info("Deleted leftover security group %s", group)
+                          remaining.remove(group)
+                      except ec2.exceptions.ClientError as e:
+                          if "InvalidGroup.NotFound" in str(e):
+                              remaining.remove(group)
+                          else:
+                              log.info("Security group %s not deletable yet: %s", group, e)
+                  if remaining:
+                      time.sleep(30)
+              return remaining
+
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] != "Delete":
+                      respond(event, context, "SUCCESS")
+                      return
+                  props = event["ResourceProperties"]
+                  deadline = time.time() + context.get_remaining_time_in_millis() / 1000 - 60
+                  remaining = cleanup(props["VpcId"], set(props.get("PreservedSecurityGroupIds", [])), deadline)
+                  if remaining:
+                      # The VPC deletion that follows reports what is left.
+                      log.warning("Security groups still in use: %s", remaining)
+                  respond(event, context, "SUCCESS")
+              except Exception as e:
+                  log.exception("Cleanup failed")
+                  # Never block the stack deletion on the safety net itself.
+                  respond(event, context, "SUCCESS", f"Network cleanup failed: {str(e)[:400]}")
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  NetworkCleanup:
+    Type: Custom::NetworkCleanup
+    DependsOn:
+      - PrivateRoute
+      - PrivateSubnet1RouteTableAssociation
+      - PrivateSubnet2RouteTableAssociation
+    Properties:
+      ServiceToken: !GetAtt NetworkCleanupFunction.Arn
+      VpcId: !Ref Vpc
+      PreservedSecurityGroupIds:
+        - !Ref AuroraSecurityGroup
+
+  ################## Aurora PostgreSQL #################
+
+  # Ingress only from the EKS cluster security group (Auto Mode nodes), added
+  # below once the cluster exists, so Aurora and EKS are created in parallel.
+  AuroraSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'Aurora PostgreSQL for aidlc-${EnvironmentName}'
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+          Description: No outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}-aurora'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  AuroraIngressFromCluster:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AuroraSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !GetAtt Cluster.ClusterSecurityGroupId
+      Description: PostgreSQL from EKS nodes
+
+  AuroraSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub 'aidlc-${EnvironmentName}-aurora'
+      DBSubnetGroupDescription: !Sub 'Aurora PostgreSQL for aidlc-${EnvironmentName}'
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    # A final snapshot is kept when the stack is deleted.
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBClusterIdentifier: !Sub 'aidlc-${EnvironmentName}-aurora'
+      Engine: aurora-postgresql
+      EngineVersion: '17.11'
+      MasterUsername: coder_admin
+      # RDS generates the master password and keeps it in Secrets Manager.
+      # It is only used to create the passwordless coder_iam role.
+      ManageMasterUserPassword: true
+      EnableIAMDatabaseAuthentication: true
+      DatabaseName: coder
+      Port: 5432
+      DBSubnetGroupName: !Ref AuroraSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref AuroraSecurityGroup
+      BackupRetentionPeriod: 7
+      StorageEncrypted: true
+      CopyTagsToSnapshot: true
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: 0.5
+        MaxCapacity: !Ref DatabaseMaxCapacity
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  AuroraInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub 'aidlc-${EnvironmentName}-aurora-1'
+      DBInstanceClass: db.serverless
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref AuroraCluster
+      PubliclyAccessible: false
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  AuroraReaderAvailabilityZone:
+    Type: Custom::AuroraReaderAvailabilityZone
+    Condition: DatabaseHighAvailabilityEnabled
+    Properties:
+      ServiceToken: !GetAtt AvailabilityZoneSelectorFunction.Arn
+      WriterInstanceId: !Ref AuroraInstance
+      Zones:
+        - !GetAtt AvailabilityZones.Zone1
+        - !GetAtt AvailabilityZones.Zone2
+
+  # Failover target in the other zone (promotion tier 0, scales with the
+  # writer). coderd uses the cluster endpoint, which follows the writer.
+  AuroraReaderInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: DatabaseHighAvailabilityEnabled
+    Properties:
+      DBInstanceIdentifier: !Sub 'aidlc-${EnvironmentName}-aurora-2'
+      DBInstanceClass: db.serverless
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref AuroraCluster
+      AvailabilityZone: !GetAtt AuroraReaderAvailabilityZone.Zone
+      PromotionTier: 0
+      PubliclyAccessible: false
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  ################## EKS #################
+
+  # EKS Auto Mode, private subnets only. Kubernetes upgrades are a
+  # KubernetesVersion stack update.
+  Cluster:
+    Type: AWS::EKS::Cluster
+    DependsOn:
+      - ClusterLogGroup
+      - NetworkCleanup
+    Properties:
+      Name: !Sub 'aidlc-${EnvironmentName}'
+      Version: !Ref KubernetesVersion
+      RoleArn: !GetAtt ClusterRole.Arn
+      BootstrapSelfManagedAddons: false
+      UpgradePolicy:
+        SupportType: STANDARD
+      AccessConfig:
+        AuthenticationMode: API
+        BootstrapClusterCreatorAdminPermissions: false
+      ComputeConfig:
+        Enabled: true
+        NodeRoleArn: !GetAtt NodeRole.Arn
+        NodePools:
+          - system
+      KubernetesNetworkConfig:
+        # Fixed, so the workspace egress policy can exclude it.
+        ServiceIpv4Cidr: 172.20.0.0/16
+        ElasticLoadBalancing:
+          Enabled: true
+      StorageConfig:
+        BlockStorage:
+          Enabled: true
+      EncryptionConfig:
+        - Provider:
+            KeyArn: !GetAtt KmsKey.Arn
+          Resources:
+            - secrets
+      Logging:
+        ClusterLogging:
+          EnabledTypes:
+            - Type: api
+            - Type: audit
+            - Type: authenticator
+            - Type: controllerManager
+            - Type: scheduler
+      # The deployment job runs in CodeBuild outside the VPC, so the API
+      # endpoint is public (IAM-authenticated) as well as private.
+      ResourcesVpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+        EndpointPublicAccess: true
+        EndpointPrivateAccess: true
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+        - Key: aidlc:stack
+          Value: !Ref AWS::StackName
+
+  DeployAccessEntry:
+    Type: AWS::EKS::AccessEntry
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !GetAtt DeployRole.Arn
+      AccessPolicies:
+        - PolicyArn: !Sub 'arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'
+          AccessScope:
+            Type: cluster
+
+  ClusterAdminAccessEntry:
+    Type: AWS::EKS::AccessEntry
+    Condition: HasClusterAdmin
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !Ref ClusterAdminPrincipalArn
+      AccessPolicies:
+        - PolicyArn: !Sub 'arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy'
+          AccessScope:
+            Type: cluster
+
+  CoderServerPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: coder
+      ServiceAccount: coder
+      RoleArn: !GetAtt CoderServerRole.Arn
+
+  WorkspacePodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: coder-ws
+      ServiceAccount: coder-ws
+      RoleArn: !GetAtt WorkspaceRole.Arn
+
+  ################## GitOps state #################
+
+  # Terraform state for the templates and AI configuration that the
+  # deployment job applies. Emptied by the teardown and deleted with the
+  # stack.
+  TerraformStateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'aidlc-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}-tfstate'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt KmsKey.Arn
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldStateVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  TerraformStateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TerraformStateBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt TerraformStateBucket.Arn
+              - !Sub '${TerraformStateBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  ################## Workspace images #################
+
+  # Images are tagged with RepositoryCommit (immutable tags); templates pin
+  # that tag. The repositories are emptied and deleted with the stack.
+  BaseImageRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub 'aidlc-${EnvironmentName}/coder-workspace-base'
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep the 10 newest images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}'
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  ClaudeCodeImageRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub 'aidlc-${EnvironmentName}/coder-workspace-claude-code'
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep the 10 newest images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}'
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  KiroCliImageRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub 'aidlc-${EnvironmentName}/coder-workspace-kiro-cli'
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep the 10 newest images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}'
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  ChallengeImageRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub 'aidlc-${EnvironmentName}/coder-workspace-challenge'
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep the 10 newest images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}'
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # Runs in parallel with the network, database and cluster. The deployment
+  # job waits for it to finish.
+  ImageBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub 'aidlc-${EnvironmentName}-images'
+      Description: !Sub 'Builds the aidlc-${EnvironmentName} workspace images'
+      ServiceRole: !GetAtt ImageBuildRole.Arn
+      EncryptionKey: !GetAtt KmsKey.Arn
+      TimeoutInMinutes: 90
+      Artifacts:
+        Type: NO_ARTIFACTS
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref ImageBuildLogGroup
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_LARGE
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: REPOSITORY_URL
+            Value: !Ref RepositoryUrl
+          - Name: REPOSITORY_COMMIT
+            Value: !Ref RepositoryCommit
+          - Name: REGISTRY
+            Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'
+          - Name: REPOSITORY_PREFIX
+            Value: !Sub 'aidlc-${EnvironmentName}'
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  git clone -q "${REPOSITORY_URL}" src
+                  git -C src checkout -q --detach "${REPOSITORY_COMMIT}"
+                  [ "$(git -C src rev-parse HEAD)" = "${REPOSITORY_COMMIT}" ]
+                  aws ecr get-login-password | docker login -u AWS --password-stdin "${REGISTRY}"
+                  tag="${REPOSITORY_COMMIT}"
+                  base="${REGISTRY}/${REPOSITORY_PREFIX}/coder-workspace-base:${tag}"
+                  build() {
+                    local name="$1" image
+                    shift
+                    image="${REGISTRY}/${REPOSITORY_PREFIX}/${name}:${tag}"
+                    if aws ecr describe-images --repository-name "${REPOSITORY_PREFIX}/${name}" \
+                        --image-ids imageTag="${tag}" > /dev/null 2>&1; then
+                      echo "${image} exists; not rebuilt"
+                      return 0
+                    fi
+                    for attempt in 1 2 3; do
+                      docker build --pull "$@" -t "${image}" "src/images/${name}" && break
+                      [ "${attempt}" = 3 ] && return 1
+                      echo "Build of ${name} failed; retrying"
+                      sleep 20
+                    done
+                    docker push "${image}"
+                  }
+                  build coder-workspace-base
+                  for name in coder-workspace-claude-code coder-workspace-kiro-cli coder-workspace-challenge; do
+                    build "${name}" --build-arg BASE_IMAGE="${base}"
+                  done
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  ImageBuild:
+    Type: Custom::ImageBuild
+    DependsOn:
+      - BaseImageRepository
+      - ClaudeCodeImageRepository
+      - KiroCliImageRepository
+      - ChallengeImageRepository
+    Properties:
+      ServiceToken: !GetAtt DeployTriggerFunction.Arn
+      Kind: images
+      ProjectName: !Ref ImageBuildProject
+      RepositoryCommit: !Ref RepositoryCommit
+
+  ################## CloudFront #################
+
+  # Kept on stack deletion so access logs survive; objects expire after 90
+  # days. CloudFormation names it, so a new stack never collides with it.
+  CloudFrontLogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      # CloudFront standard logging writes with ACLs.
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # The deployment job replaces the placeholder origin with the internal NLB
+  # through a CloudFront VPC origin, and restores it on teardown.
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub 'Coder AI-DLC demo (aidlc-${EnvironmentName})'
+        Enabled: true
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        Logging:
+          Bucket: !GetAtt CloudFrontLogBucket.DomainName
+          IncludeCookies: false
+          Prefix: cloudfront-logs/
+        Origins:
+          - Id: coder-nlb-origin
+            DomainName: placeholder.example.com
+            CustomOriginConfig:
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginProtocolPolicy: http-only
+              OriginSSLProtocols:
+                - TLSv1.2
+              OriginReadTimeout: 120
+              OriginKeepaliveTimeout: 30
+        DefaultCacheBehavior:
+          TargetOriginId: coder-nlb-origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          ForwardedValues:
+            QueryString: true
+            Cookies:
+              Forward: all
+            Headers:
+              - '*'
+          MinTTL: 0
+          DefaultTTL: 0
+          MaxTTL: 0
+      Tags:
+        - Key: Name
+          Value: !Sub 'aidlc-${EnvironmentName}'
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  ################## Deployment #################
+
+  DeployProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub 'aidlc-${EnvironmentName}-deploy'
+      Description: !Sub 'Deploys, upgrades and tears down Coder in aidlc-${EnvironmentName}'
+      ServiceRole: !GetAtt DeployRole.Arn
+      EncryptionKey: !GetAtt KmsKey.Arn
+      TimeoutInMinutes: 120
+      Artifacts:
+        Type: NO_ARTIFACTS
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref DeployLogGroup
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: !Sub '${DeployImageRepository}:${CoderVersion}'
+        ImagePullCredentialsType: !Ref DeployImagePullCredentials
+        EnvironmentVariables:
+          - Name: AIDLC_ACTION
+            Value: deploy
+          - Name: REPOSITORY_URL
+            Value: !Ref RepositoryUrl
+          - Name: REPOSITORY_COMMIT
+            Value: !Ref RepositoryCommit
+          - Name: STACK_NAME
+            Value: !Ref AWS::StackName
+          - Name: ENVIRONMENT_NAME
+            Value: !Ref EnvironmentName
+          - Name: EKS_CLUSTER_NAME
+            Value: !Ref Cluster
+          - Name: CODER_VERSION
+            Value: !Ref CoderVersion
+          - Name: CODER_REPLICAS
+            Value: !If [HasLicense, !Ref ControlPlaneReplicas, '1']
+          - Name: VPC_ID
+            Value: !Ref Vpc
+          - Name: VPC_CIDR
+            Value: !GetAtt Vpc.CidrBlock
+          - Name: PRIVATE_SUBNET_1
+            Value: !Ref PrivateSubnet1
+          - Name: PRIVATE_SUBNET_2
+            Value: !Ref PrivateSubnet2
+          - Name: DB_CLUSTER_ID
+            Value: !Ref AuroraCluster
+          - Name: DB_HOST
+            Value: !GetAtt AuroraCluster.Endpoint.Address
+          - Name: DB_PORT
+            Value: !GetAtt AuroraCluster.Endpoint.Port
+          - Name: DB_NAME
+            Value: coder
+          - Name: DB_MASTER_USERNAME
+            Type: SECRETS_MANAGER
+            Value: !Sub '${AuroraCluster.MasterUserSecret.SecretArn}:username'
+          - Name: DB_MASTER_PASSWORD
+            Type: SECRETS_MANAGER
+            Value: !Sub '${AuroraCluster.MasterUserSecret.SecretArn}:password'
+          - Name: CODER_ADMIN_EMAIL
+            Value: !Ref CoderAdminEmail
+          - Name: CODER_ADMIN_USERNAME
+            Value: !Ref CoderAdminUsername
+          - Name: CODER_ADMIN_PASSWORD
+            Type: SECRETS_MANAGER
+            Value: !Ref AdminPasswordSecret
+          - !If
+            - HasLicense
+            - Name: CODER_LICENSE
+              Type: SECRETS_MANAGER
+              Value: !Ref LicenseSecret
+            - !Ref AWS::NoValue
+          - Name: CLOUDFRONT_DISTRIBUTION_ID
+            Value: !Ref Distribution
+          - Name: CLOUDFRONT_DOMAIN
+            Value: !GetAtt Distribution.DomainName
+          - Name: TF_STATE_BUCKET
+            Value: !Ref TerraformStateBucket
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            pre_build:
+              commands:
+                - |
+                  # Check out the pinned commit. A failure here skips the
+                  # build phase and fails the stack operation.
+                  fail() {
+                    echo "ERROR: $1"
+                    if [ "${AIDLC_ACTION}" = "deploy" ] && [ -n "${WAIT_HANDLE_URL:-}" ]; then
+                      curl -sS -X PUT -H 'Content-Type:' --data-binary \
+                        "$(jq -cn --arg r "$1" '{Status:"FAILURE",Reason:$r,UniqueId:"aidlc-deploy",Data:$r}')" \
+                        "${WAIT_HANDLE_URL}" || true
+                    fi
+                    if [ -n "${CFN_RESPONSE_URL:-}" ]; then
+                      curl -sS -X PUT -H 'Content-Type:' --data-binary \
+                        "$(jq -cn --arg r "$1" --arg s "${CFN_STACK_ID}" --arg q "${CFN_REQUEST_ID}" \
+                          --arg l "${CFN_LOGICAL_RESOURCE_ID}" --arg p "${CFN_PHYSICAL_RESOURCE_ID}" \
+                          '{Status:"FAILED",Reason:$r,StackId:$s,RequestId:$q,LogicalResourceId:$l,PhysicalResourceId:$p}')" \
+                        "${CFN_RESPONSE_URL}" || true
+                    fi
+                    exit 1
+                  }
+                  git clone -q "${REPOSITORY_URL}" src ||
+                    fail "Could not clone ${REPOSITORY_URL}"
+                  git -C src checkout -q --detach "${REPOSITORY_COMMIT}" ||
+                    fail "Commit ${REPOSITORY_COMMIT} is not in ${REPOSITORY_URL}"
+                  [ "$(git -C src rev-parse HEAD)" = "${REPOSITORY_COMMIT}" ] ||
+                    fail "Checked out $(git -C src rev-parse HEAD), not ${REPOSITORY_COMMIT}"
+            build:
+              commands:
+                - bash src/deploy/coder-deploy.sh "${AIDLC_ACTION}"
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # Starts the deployment job on Create/Update (stack create waits on
+  # DeployWaitCondition; an update waits for the job's custom resource
+  # response) and the teardown job on Delete. With Kind=images it starts the
+  # image build and returns its ID at once.
+  DeployTriggerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'aidlc-${EnvironmentName}-deploy-trigger'
+      Description: !Sub 'Starts the aidlc-${EnvironmentName} deployment, teardown and image build jobs'
+      Handler: index.handler
+      Role: !GetAtt FunctionRole.Arn
+      Runtime: python3.13
+      Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref FunctionLogGroup
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import urllib.request
+
+          import boto3
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          codebuild = boto3.client("codebuild")
+          cloudformation = boto3.client("cloudformation")
+
+
+          def env(name, value):
+              return {"name": name, "value": value, "type": "PLAINTEXT"}
+
+
+          def respond(event, context, physical_id, status, reason="", data=None):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or f"See CloudWatch log stream {context.log_stream_name}",
+                  "PhysicalResourceId": physical_id,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data or {},
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          def stop_running_builds(project):
+              ids = codebuild.list_builds_for_project(projectName=project)["ids"][:20]
+              for build in codebuild.batch_get_builds(ids=ids)["builds"] if ids else []:
+                  if build["buildStatus"] == "IN_PROGRESS":
+                      log.info("Stopping build %s", build["id"])
+                      codebuild.stop_build(id=build["id"])
+
+
+          def cfn_response_env(event, physical_id):
+              return [
+                  env("CFN_RESPONSE_URL", event["ResponseURL"]),
+                  env("CFN_STACK_ID", event["StackId"]),
+                  env("CFN_REQUEST_ID", event["RequestId"]),
+                  env("CFN_LOGICAL_RESOURCE_ID", event["LogicalResourceId"]),
+                  env("CFN_PHYSICAL_RESOURCE_ID", physical_id),
+              ]
+
+
+          def images(event, context, project, physical_id):
+              if event["RequestType"] == "Delete":
+                  stop_running_builds(project)
+                  respond(event, context, physical_id, "SUCCESS")
+                  return
+              build = codebuild.start_build(projectName=project)["build"]["id"]
+              log.info("Started image build %s", build)
+              respond(event, context, physical_id, "SUCCESS", data={"BuildId": build})
+
+
+          def handler(event, context):
+              request = event["RequestType"]
+              props = event["ResourceProperties"]
+              project = props["ProjectName"]
+              # Stable across updates, so an Update never triggers a Delete.
+              physical_id = event.get("PhysicalResourceId") or f"{project}-trigger"
+              log.info("%s request for %s", request, project)
+              try:
+                  if props.get("Kind") == "images":
+                      images(event, context, project, physical_id)
+                      return
+                  overrides = [env("IMAGE_BUILD_ID", props.get("ImageBuildId", ""))]
+                  if request == "Delete":
+                      stop_running_builds(project)
+                      build = codebuild.start_build(projectName=project, environmentVariablesOverride=[
+                          env("AIDLC_ACTION", "teardown"), *overrides, *cfn_response_env(event, physical_id)])
+                      log.info("Started teardown build %s", build["build"]["id"])
+                      return
+                  if request == "Update":
+                      status = cloudformation.describe_stacks(
+                          StackName=event["StackId"])["Stacks"][0]["StackStatus"]
+                      if status == "UPDATE_ROLLBACK_IN_PROGRESS":
+                          # A failing job would also fail the rollback.
+                          log.info("Stack is rolling back; not starting a deployment build")
+                          respond(event, context, physical_id, "SUCCESS",
+                                  "Rollback: deployment job not re-run. Start the CodeBuild project to re-apply the previous settings.")
+                          return
+                      build = codebuild.start_build(projectName=project, environmentVariablesOverride=[
+                          env("AIDLC_ACTION", "deploy"), *overrides, *cfn_response_env(event, physical_id)])
+                      log.info("Started update deployment build %s", build["build"]["id"])
+                      return
+                  build = codebuild.start_build(projectName=project, environmentVariablesOverride=[
+                      env("AIDLC_ACTION", "deploy"), *overrides,
+                      env("WAIT_HANDLE_URL", props["WaitHandleUrl"]),
+                  ])
+                  log.info("Started deployment build %s", build["build"]["id"])
+                  respond(event, context, physical_id, "SUCCESS")
+              except Exception as e:
+                  log.exception("Request failed")
+                  respond(event, context, physical_id, "FAILED", str(e)[:500])
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  DeployTrigger:
+    Type: Custom::DeployTrigger
+    # Deleted first on stack deletion: the teardown job removes what
+    # Kubernetes created (load balancer, volumes) and the CloudFront VPC
+    # origin while the cluster, its access entry and the network still exist.
+    DependsOn:
+      - DeployAccessEntry
+      - CoderServerPodIdentity
+      - WorkspacePodIdentity
+      - AuroraInstance
+      - AuroraIngressFromCluster
+      - TerraformStateBucketPolicy
+      - PrivateRoute
+      - PrivateSubnet1RouteTableAssociation
+      - PrivateSubnet2RouteTableAssociation
+    Properties:
+      ServiceToken: !GetAtt DeployTriggerFunction.Arn
+      ServiceTimeout: 3600
+      ProjectName: !Ref DeployProject
+      WaitHandleUrl: !Ref DeployWaitHandle
+      ImageBuildId: !GetAtt ImageBuild.BuildId
+      # A stack update that changes any of these re-runs the deployment job.
+      CoderVersion: !Ref CoderVersion
+      RepositoryCommit: !Ref RepositoryCommit
+      CoderReplicas: !If [HasLicense, !Ref ControlPlaneReplicas, '1']
+      LicenseSecret: !If [HasLicense, !Ref LicenseSecret, none]
+      KubernetesVersion: !Ref KubernetesVersion
+
+  DeployWaitHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+
+  DeployWaitCondition:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: DeployTrigger
+    Properties:
+      Handle: !Ref DeployWaitHandle
+      Timeout: !Ref DeploymentTimeoutSeconds
+      Count: 1
+
+Outputs:
+  CoderURL:
+    Description: Coder URL
+    Value: !Sub 'https://${Distribution.DomainName}'
+
+  EnvironmentName:
+    Description: Environment name
+    Value: !Ref EnvironmentName
+
+  CoderAdminUsername:
+    Description: Username of the first Coder admin
+    Value: !Ref CoderAdminUsername
+
+  CoderAdminPasswordSecretArn:
+    Description: Secrets Manager secret holding the first Coder admin's password
+    Value: !Ref AdminPasswordSecret
+
+  EKSClusterName:
+    Description: EKS cluster name
+    Value: !Ref Cluster
+
+  KubeconfigCommand:
+    Description: Configures kubectl for the cluster (needs an EKS access entry, see ClusterAdminPrincipalArn)
+    Value: !Sub 'aws eks update-kubeconfig --region ${AWS::Region} --name ${Cluster}'
+
+  CoderNamespace:
+    Description: Kubernetes namespace of coderd
+    Value: coder
+
+  WorkspaceNamespace:
+    Description: Kubernetes namespace for workspaces
+    Value: coder-ws
+
+  WorkspaceRoleArn:
+    Description: IAM role of workspace pods (service account coder-ws, EKS Pod Identity)
+    Value: !GetAtt WorkspaceRole.Arn
+
+  WorkspaceImageRepositoryPrefix:
+    Description: ECR repository prefix of the workspace images
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/aidlc-${EnvironmentName}'
+
+  WorkspaceImageTag:
+    Description: Tag of the workspace images (the deployed commit)
+    Value: !Ref RepositoryCommit
+
+  NatGatewayPublicIps:
+    Description: Outbound public IP addresses of the environment, fixed for the life of the stack
+    Value: !Join [', ', [!Ref NatGatewayEIP1, !Ref NatGatewayEIP2]]
+
+  TerraformStateBucketName:
+    Description: S3 bucket with the Terraform state of the templates and AI configuration
+    Value: !Ref TerraformStateBucket
+
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID
+    Value: !Ref Distribution
+
+  DatabaseEndpoint:
+    Description: Aurora PostgreSQL endpoint
+    Value: !Sub '${AuroraCluster.Endpoint.Address}:${AuroraCluster.Endpoint.Port}'
+
+  DeploymentLogs:
+    Description: CloudWatch log group of the deployment and teardown job
+    Value: !Ref DeployLogGroup
