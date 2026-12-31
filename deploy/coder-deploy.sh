@@ -432,7 +432,7 @@ installed_coder_version() {
 # Aurora snapshot and stops every replica (Coder doesn't support rolling
 # upgrades across minor versions). Patch upgrades roll.
 prepare_upgrade() {
-  local installed snapshot
+  local installed snapshot i
   installed="$(installed_coder_version)"
   if [ -z "$installed" ] || [ "$installed" = "$CODER_VERSION" ]; then
     return 0
@@ -453,7 +453,13 @@ prepare_upgrade() {
   aws rds wait db-cluster-snapshot-available --region "$REGION" --db-cluster-snapshot-identifier "$snapshot"
   log "Stopping every coderd replica before the migrations"
   kubectl -n "$NAMESPACE" scale "deployment/${RELEASE}" --replicas=0
-  kubectl -n "$NAMESPACE" wait --for=delete pod -l "app.kubernetes.io/name=coder,app.kubernetes.io/instance=${RELEASE}" --timeout=10m
+  for ((i = 1; i <= 60; i++)); do
+    [ -z "$(kubectl -n "$NAMESPACE" get pods -o name \
+      -l "app.kubernetes.io/name=coder,app.kubernetes.io/instance=${RELEASE}")" ] && return 0
+    sleep 10
+  done
+  echo "ERROR: coderd pods were still running 10 minutes after scaling to zero." >&2
+  return 1
 }
 
 restrict_load_balancer() {
