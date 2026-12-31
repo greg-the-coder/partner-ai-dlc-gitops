@@ -1,10 +1,10 @@
 ---
-display_name: AWS Workshop - AI Agent Development
-description: Build advanced AI agents and deploy them to AWS. Fargate workspace pre-loaded with agent frameworks (Strands, LangGraph, LangChain, LlamaIndex, Lyzr), AWS CDK/CLI, and Amazon Bedrock access.
+display_name: AI Agent Development
+description: Build advanced AI agents and deploy them to AWS. EC2 Nitro sandbox workspace pre-loaded with agent frameworks (Strands, LangGraph, LangChain, LlamaIndex, Lyzr), AWS CDK/CLI, and Amazon Bedrock access.
 icon: ../../../site/static/icon/k8s.png
 maintainer_github: coder
 verified: true
-tags: [kubernetes, fargate, ai, agents, agent-development, bedrock, python, coder-agents]
+tags: [kubernetes, nitro-sandbox, ai, agents, agent-development, bedrock, python, coder-agents]
 optimized_for: coder-agents
 ---
 
@@ -15,8 +15,8 @@ optimized_for: coder-agents
 > tooling are pre-installed, so an agent — or a human builder — can start building on
 > the first turn without setting up the environment.
 
-A serverless Coder workspace for **building advanced AI agents and deploying them to AWS**.
-It runs on **AWS Fargate** with a persistent EFS-backed home directory and comes with a
+A Coder workspace for **building advanced AI agents and deploying them to AWS**.
+It runs in an **EC2 Nitro sandbox** with a persistent EBS home volume and comes with a
 curated set of agentic-AI frameworks, AWS SDKs/tooling, and Amazon Bedrock access baked into
 the image — everything you need to go from prototype to a deployable agent.
 
@@ -30,7 +30,7 @@ the image — everything you need to go from prototype to a deployable agent.
   preconfigured to call Amazon Bedrock models via the workspace IAM role.
 - **Multi-framework** — build with Strands, LangGraph/LangChain, LlamaIndex, or Lyzr, and
   compare approaches in a single environment.
-- **Persistent workspace** — work survives restarts via an EFS `ReadWriteMany` home volume.
+- **Persistent workspace** — work survives restarts on an encrypted EBS home volume.
 
 ## Capabilities
 
@@ -45,12 +45,12 @@ the image — everything you need to go from prototype to a deployable agent.
 The workspace points the Python agent SDKs at the Coder AI Gateway so notebook LLM
 calls are governed centrally. The agent kernel (`Python (Agents)`) inherits:
 
-- `ANTHROPIC_BASE_URL` → `<access_url>/api/v2/ai-gateway/bedrock`
-- `OPENAI_BASE_URL` → `<access_url>/api/v2/ai-gateway/openai-compat/v1`
+- `ANTHROPIC_BASE_URL` → `<access_url>/api/v2/ai-gateway/bedrock-claude-sonnet`
+- `OPENAI_BASE_URL` → `<access_url>/api/v2/ai-gateway/bedrock-mantle/v1`
 
 - `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` → the user's Coder session token
 
-> The path segment (`bedrock` / `openai-compat`) is the **AI Gateway provider name**
+> The path segment (`bedrock-claude-sonnet` / `bedrock-mantle`) is the **AI Gateway provider name**
 > from `ai-providers/`, not the API type — the gateway routes
 > `/api/v2/ai-gateway/<provider-name>/`.
 
@@ -60,11 +60,11 @@ config:
 ```python
 # Anthropic protocol -> gateway -> Bedrock provider
 from langchain_anthropic import ChatAnthropic
-llm = ChatAnthropic(model="global.anthropic.claude-opus-4-6-v1")
+llm = ChatAnthropic(model="us.anthropic.claude-sonnet-5-6")
 
 # OpenAI protocol -> gateway -> Bedrock (OpenAI-compatible) provider
 from langchain_openai import ChatOpenAI
-llm = ChatOpenAI(model="us.openai.gpt-5.6-sol")   # or "us.xai.grok-4.6"
+llm = ChatOpenAI(model="openai.gpt-5.6-terra")
 ```
 
 > **Bedrock SigV4 is not gateway-routable.** The AI Gateway only exposes OpenAI- and
@@ -92,23 +92,23 @@ llm = ChatOpenAI(model="us.openai.gpt-5.6-sol")   # or "us.xai.grok-4.6"
 
 ## Runtime & infrastructure
 
-- **Compute lanes (`Compute Lane` parameter):**
-  - `fargate` (default) — serverless AWS Fargate, Firecracker microVM isolation; no nodes to manage.
-  - `spot` — EKS Auto Mode EC2 Spot NodePool (`coder-ws-spot`); auto-scaled, low cost.
-  - `nitro` — **AWS Nitro Sandbox** (`isolated-sandbox` RuntimeClass) on a dedicated on-demand NodePool (`coder-ws-nitro`): each workspace Pod runs in its own hardware-isolated microVM with its own kernel — the strongest per-workspace isolation, ideal for untrusted or agent-generated code. Requires EKS Auto Mode on Kubernetes 1.36+; egress uses the deployment's existing network controls.
-  - **Choosing a lane:** see the [compute-lane comparison](../../README.md#choosing-a-lane) for each lane's benefits, trade-offs, and when to use it.
-- **Storage:** Amazon EFS access point mounted at `/home/coder` (`ReadWriteMany`, persistent)
+- **Compute:** a Kubernetes Deployment in its own **EC2 Nitro sandbox** (`isolated-sandbox`
+  RuntimeClass) on the `nitro-sandbox` node pool: a hardware-isolated microVM with its own
+  kernel, suited to untrusted or agent-generated code. Requests equal limits; Auto Mode keeps
+  the node while the workspace runs.
+- **Storage:** an encrypted EBS volume (`coder-ws-gp3`, `ReadWriteOncePod`) at `/home/coder`;
+  it persists across restarts and can be grown.
+- **Prebuilds:** the **Standard** preset keeps the stack's `PrebuildsPerTemplate` workspaces
+  ready (business hours by default), so a new workspace is usually claimed, not built.
+- **Cost:** each vCPU counts as one quota credit against the user's `WorkspaceQuotaPerUser`.
 - **Image:** built from [`images/coder-workspace-challenge/Dockerfile`](../../images/coder-workspace-challenge/Dockerfile)
 
 ## Parameters
 
-| Parameter | Default | Range |
-|-----------|---------|-------|
-| CPU cores | 4 | 2–8 |
-| Memory (GB) | 8 | 4–16 |
-| Compute Lane | fargate | fargate / spot / nitro |
-
-Storage is provisioned automatically via EFS; there is no disk-size parameter.
+| Parameter | Default | Options |
+|-----------|---------|---------|
+| Workspace size | 4 vCPU, 16 GiB | 2 vCPU/8 GiB, 4 vCPU/16 GiB, 8 vCPU/32 GiB |
+| Home volume (GiB) | 30 | 10–500, can only grow |
 
 ## Notes
 
@@ -116,7 +116,7 @@ Storage is provisioned automatically via EFS; there is no disk-size parameter.
   add system packages. Files under `/home/coder` persist across restarts.
 - The OpenAI client libraries (`openai`, `langchain-openai`, `llama-index-llms-openai`) used
   for the gateway's OpenAI-compatible path are baked into the shared base image
-  (`images/coder-workspace-base/Dockerfile`); rebuild the workspace images (Step 1 pipeline)
+  (`images/coder-workspace-base/Dockerfile`); rebuild the workspace images (a new `RepositoryCommit`)
   to pick them up on the pre-baked `Python (Agents)` kernel.
 - Optimized for Coder Agents: this is also the recommended workspace when running
   Coder Agents against this deployment.

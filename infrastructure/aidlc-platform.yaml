@@ -34,6 +34,16 @@ Metadata:
           - WorkspaceAwsAccess
           - WorkspaceMaxVcpus
           - ProvisionerReplicas
+          - WorkspaceQuotaPerUser
+          - PrebuildsPerTemplate
+          - PrebuildSchedule
+          - PrebuildTimezone
+      - Label:
+          default: Custom domain (optional)
+        Parameters:
+          - CustomDomain
+          - CustomDomainCertificateArn
+          - CustomDomainHostedZoneId
       - Label:
           default: Workshop account access
         Parameters:
@@ -78,6 +88,20 @@ Metadata:
         default: Workspace vCPU limit
       ProvisionerReplicas:
         default: Provisioner replicas
+      WorkspaceQuotaPerUser:
+        default: Workspace quota per user (vCPUs)
+      PrebuildsPerTemplate:
+        default: Prebuilt workspaces per template
+      PrebuildSchedule:
+        default: Prebuild schedule
+      PrebuildTimezone:
+        default: Prebuild schedule time zone
+      CustomDomain:
+        default: Custom domain
+      CustomDomainCertificateArn:
+        default: ACM certificate (us-east-1)
+      CustomDomainHostedZoneId:
+        default: Route 53 hosted zone ID
       WorkshopRoleTrustedPrincipalArns:
         default: Principals that can assume aidlc-workshop-<env>
       WorkshopRoleExternalId:
@@ -208,6 +232,69 @@ Parameters:
     Default: 2
     AllowedValues: [1, 2, 3, 4, 6, 8]
 
+  WorkspaceQuotaPerUser:
+    Type: Number
+    Description: >-
+      Workspace quota of every user, in vCPUs of running workspaces (a
+      running workspace costs one credit per vCPU; stopped ones cost
+      nothing). Needs a license.
+    Default: 16
+    MinValue: 2
+    MaxValue: 1024
+
+  PrebuildsPerTemplate:
+    Type: Number
+    Description: >-
+      Prebuilt workspaces kept ready for each template's default preset, so
+      a new workspace starts in seconds. They run on the Nitro sandbox pool
+      and count against WorkspaceMaxVcpus. 0 turns prebuilds off. Needs a
+      license.
+    Default: 1
+    MinValue: 0
+    MaxValue: 10
+
+  PrebuildSchedule:
+    Type: String
+    Description: >-
+      business-hours keeps the prebuilds Monday to Friday 07:00-19:00 in
+      PrebuildTimezone and none otherwise; always keeps them at all times.
+    Default: business-hours
+    AllowedValues: [business-hours, always]
+
+  PrebuildTimezone:
+    Type: String
+    Description: IANA time zone of the prebuild schedule.
+    Default: America/Chicago
+    AllowedPattern: '^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$'
+
+  CustomDomain:
+    Type: String
+    Description: >-
+      Optional domain for Coder, such as coder.example.com. CloudFront
+      serves it and *.<domain>, so workspace apps can use subdomains. Empty:
+      the CloudFront domain, without subdomain apps.
+    Default: ''
+    AllowedPattern: '^$|^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
+    ConstraintDescription: Empty, or a lowercase domain name.
+
+  CustomDomainCertificateArn:
+    Type: String
+    Description: >-
+      ACM certificate in us-east-1 for CustomDomain and *.CustomDomain
+      (required with CustomDomain).
+    Default: ''
+    AllowedPattern: '^$|^arn:aws:acm:us-east-1:[0-9]{12}:certificate/[0-9a-f-]+$'
+    ConstraintDescription: Empty, or an ACM certificate ARN in us-east-1.
+
+  CustomDomainHostedZoneId:
+    Type: String
+    Description: >-
+      Optional Route 53 public hosted zone of CustomDomain; the stack then
+      creates its alias records. Otherwise point CustomDomain and
+      *.CustomDomain at the CloudFrontDomain output with CNAME records.
+    Default: ''
+    AllowedPattern: '^$|^Z[A-Z0-9]{1,31}$'
+
   WorkshopRoleTrustedPrincipalArns:
     Type: CommaDelimitedList
     Description: >-
@@ -287,6 +374,16 @@ Rules:
     Assertions:
       - Assert: !Contains [[us-east-1, us-east-2, us-west-2], !Ref AWS::Region]
         AssertDescription: The platform supports us-east-1, us-east-2 and us-west-2.
+  CustomDomainCertificate:
+    RuleCondition: !Not [!Equals [!Ref CustomDomain, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CustomDomainCertificateArn, '']]
+        AssertDescription: CustomDomain needs CustomDomainCertificateArn (an ACM certificate in us-east-1).
+  CustomDomainZone:
+    RuleCondition: !Not [!Equals [!Ref CustomDomainHostedZoneId, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CustomDomain, '']]
+        AssertDescription: CustomDomainHostedZoneId needs CustomDomain.
 
 Conditions:
   HasLicense: !Not [!Equals [!Ref CoderLicense, '']]
@@ -297,6 +394,9 @@ Conditions:
   WorkspaceWorkshopAccess: !Equals [!Ref WorkspaceAwsAccess, workshop]
   HasWorkshopPrincipals: !Not [!Equals [!Join ['', !Ref WorkshopRoleTrustedPrincipalArns], '']]
   HasWorkshopExternalId: !Not [!Equals [!Ref WorkshopRoleExternalId, '']]
+  HasCustomDomain: !Not [!Equals [!Ref CustomDomain, '']]
+  HasCustomDomainZone: !Not [!Equals [!Ref CustomDomainHostedZoneId, '']]
+  CustomDomainWithoutZone: !And [!Condition HasCustomDomain, !Not [!Condition HasCustomDomainZone]]
 
 Resources:
   ################## Encryption and secrets #################
@@ -1789,6 +1889,16 @@ Resources:
       DistributionConfig:
         Comment: !Sub 'Coder AI-DLC demo (aidlc-${EnvironmentName})'
         Enabled: true
+        Aliases: !If
+          - HasCustomDomain
+          - [!Ref CustomDomain, !Sub '*.${CustomDomain}']
+          - !Ref AWS::NoValue
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref CustomDomainCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
         PriceClass: PriceClass_100
         HttpVersion: http2and3
         Logging:
@@ -1825,6 +1935,23 @@ Resources:
           Value: !Sub 'aidlc-${EnvironmentName}'
         - Key: aidlc:environment
           Value: !Ref EnvironmentName
+
+  CustomDomainRecords:
+    Type: AWS::Route53::RecordSetGroup
+    Condition: HasCustomDomainZone
+    Properties:
+      HostedZoneId: !Ref CustomDomainHostedZoneId
+      RecordSets:
+        - Name: !Ref CustomDomain
+          Type: A
+          AliasTarget:
+            DNSName: !GetAtt Distribution.DomainName
+            HostedZoneId: Z2FDTNDATAQYW2
+        - Name: !Sub '*.${CustomDomain}'
+          Type: A
+          AliasTarget:
+            DNSName: !GetAtt Distribution.DomainName
+            HostedZoneId: Z2FDTNDATAQYW2
 
   ################## Deployment #################
 
@@ -1903,6 +2030,22 @@ Resources:
             Value: !Ref Distribution
           - Name: CLOUDFRONT_DOMAIN
             Value: !GetAtt Distribution.DomainName
+          # Host of CODER_ACCESS_URL; CUSTOM_DOMAIN also sets the wildcard
+          # access URL.
+          - Name: ACCESS_HOST
+            Value: !If [HasCustomDomain, !Ref CustomDomain, !GetAtt Distribution.DomainName]
+          - Name: CUSTOM_DOMAIN
+            Value: !Ref CustomDomain
+          - Name: IMAGE_REPOSITORY_PREFIX
+            Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/aidlc-${EnvironmentName}'
+          - Name: WORKSPACE_QUOTA
+            Value: !Ref WorkspaceQuotaPerUser
+          - Name: PREBUILDS_PER_TEMPLATE
+            Value: !Ref PrebuildsPerTemplate
+          - Name: PREBUILD_SCHEDULE
+            Value: !Ref PrebuildSchedule
+          - Name: PREBUILD_TIMEZONE
+            Value: !Ref PrebuildTimezone
           - Name: TF_STATE_BUCKET
             Value: !Ref TerraformStateBucket
           - Name: KMS_KEY_ARN
@@ -2105,6 +2248,14 @@ Resources:
       KubernetesVersion: !Ref KubernetesVersion
       WorkspaceMaxVcpus: !Ref WorkspaceMaxVcpus
       ProvisionerReplicas: !Ref ProvisionerReplicas
+      WorkspaceQuotaPerUser: !Ref WorkspaceQuotaPerUser
+      PrebuildsPerTemplate: !Ref PrebuildsPerTemplate
+      PrebuildSchedule: !Ref PrebuildSchedule
+      PrebuildTimezone: !Ref PrebuildTimezone
+      # A CloudFormation update of the distribution puts the placeholder
+      # origin back; the job then reconnects the VPC origin.
+      CustomDomain: !Ref CustomDomain
+      CustomDomainCertificateArn: !Ref CustomDomainCertificateArn
 
   DeployWaitHandle:
     Type: AWS::CloudFormation::WaitConditionHandle
@@ -2120,7 +2271,19 @@ Resources:
 Outputs:
   CoderURL:
     Description: Coder URL
-    Value: !Sub 'https://${Distribution.DomainName}'
+    Value: !If
+      - HasCustomDomain
+      - !Sub 'https://${CustomDomain}'
+      - !Sub 'https://${Distribution.DomainName}'
+
+  CloudFrontDomain:
+    Description: CloudFront domain of the distribution
+    Value: !GetAtt Distribution.DomainName
+
+  CustomDomainDnsRecords:
+    Condition: CustomDomainWithoutZone
+    Description: DNS records to create for the custom domain
+    Value: !Sub 'CNAME ${CustomDomain} and *.${CustomDomain} -> ${Distribution.DomainName}'
 
   EnvironmentName:
     Description: Environment name

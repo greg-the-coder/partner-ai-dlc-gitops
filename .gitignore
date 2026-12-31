@@ -35,3 +35,6 @@ override.tf.json
 # Ignore CLI configuration files
 .terraformrc
 terraform.rc
+
+# Copies of templates/modules made by templates/vendor-module.sh
+templates/*/modules/

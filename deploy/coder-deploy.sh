@@ -11,10 +11,12 @@
 #                              bootstrap the database role, install or
 #                              upgrade Coder with Helm, create the first
 #                              admin, apply the license, install the external
-#                              provisioners, check workspace egress, point
-#                              CloudFront at the internal NLB through a VPC
-#                              origin, wait for the workspace image build,
-#                              and answer CloudFormation.
+#                              provisioners, check workspace egress, wait
+#                              for the workspace image build, push the
+#                              workspace templates and the Everyone quota
+#                              (Premium), point CloudFront at the internal
+#                              NLB through a VPC origin, and answer
+#                              CloudFormation.
 #   coder-deploy.sh teardown   Remove what Kubernetes created outside
 #                              CloudFormation (load balancer, volumes), the
 #                              CloudFront VPC origin and the Terraform state,
@@ -27,8 +29,10 @@
 #   DB_HOST, DB_PORT, DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*,
 #   CODER_ADMIN_EMAIL, CODER_ADMIN_USERNAME, CODER_ADMIN_PASSWORD*,
 #   CODER_LICENSE* (optional), CLOUDFRONT_DISTRIBUTION_ID, CLOUDFRONT_DOMAIN,
-#   TF_STATE_BUCKET, REPOSITORY_COMMIT, KMS_KEY_ARN, SERVICE_CIDR,
-#   WORKSPACE_MAX_VCPUS, PROVISIONER_REPLICAS
+#   ACCESS_HOST, CUSTOM_DOMAIN (optional), IMAGE_REPOSITORY_PREFIX,
+#   WORKSPACE_QUOTA, PREBUILDS_PER_TEMPLATE, PREBUILD_SCHEDULE,
+#   PREBUILD_TIMEZONE, TF_STATE_BUCKET, REPOSITORY_COMMIT, KMS_KEY_ARN,
+#   SERVICE_CIDR, WORKSPACE_MAX_VCPUS, PROVISIONER_REPLICAS
 #   (* injected from Secrets Manager)
 # Set by the trigger function per request:
 #   IMAGE_BUILD_ID, and WAIT_HANDLE_URL (stack create) or CFN_RESPONSE_URL,
@@ -64,6 +68,12 @@ PROVISIONER_KEY_NAME="workspaces"
 PROVISIONER_KEY_SECRET="coder-provisioner-key"
 PROVISIONER_KEY_CHANGED=0
 DB_IAM_USER="coder_iam"
+# Service account that pushes the templates (templates/main.tf) and sets the
+# Everyone group's quota; its API token is kept in GITOPS_TOKEN_SECRET.
+GITOPS_USER="aidlc-gitops"
+GITOPS_TOKEN_SECRET="coder-gitops-token"
+GITOPS_TOKEN=""
+TEMPLATES_STATE_KEY="coder/templates.tfstate"
 SSM_PREFIX="/aidlc/${ENVIRONMENT_NAME:-}"
 CLOUDFRONT_PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
 # CloudFront reaches the internal NLB through this VPC origin. The
@@ -140,8 +150,8 @@ on_exit() {
   case "$ACTION" in
     deploy)
       if [ "$rc" -eq 0 ]; then
-        signal_wait_condition SUCCESS "Coder is available at https://${CLOUDFRONT_DOMAIN}"
-        send_cfn_response SUCCESS "Coder is available at https://${CLOUDFRONT_DOMAIN}"
+        signal_wait_condition SUCCESS "Coder is available at https://${ACCESS_HOST}"
+        send_cfn_response SUCCESS "Coder is available at https://${ACCESS_HOST}"
       else
         signal_wait_condition FAILURE "Coder deployment failed. $(build_log_hint)"
         send_cfn_response FAILED "Coder deployment failed. $(build_log_hint)"
@@ -654,9 +664,10 @@ EOF
 # destinations, not the internet (spikes/phase2/RESULTS.md), so the
 # allowlist doesn't hold there yet.
 apply_workspace_network_policies() {
-  local dns_ip domains
+  local dns_ip domains hosts=("$ACCESS_HOST")
+  [ -n "${CUSTOM_DOMAIN:-}" ] && hosts+=("*.${CUSTOM_DOMAIN}")
   dns_ip="$(cidr_host "$SERVICE_CIDR" 10)"
-  domains="$(printf '%s\n' "${EGRESS_ALLOWLIST_DOMAINS[@]}" "$CLOUDFRONT_DOMAIN" | jq -R . | jq -cs .)"
+  domains="$(printf '%s\n' "${EGRESS_ALLOWLIST_DOMAINS[@]}" "${hosts[@]}" | jq -R . | jq -cs .)"
   log "Applying the ${WORKSPACE_NAMESPACE} network policies (DNS ${dns_ip}, allowlist ${domains})"
   kubectl apply -f - << EOF
 apiVersion: v1
@@ -909,7 +920,8 @@ restrict_load_balancer() {
 }
 
 install_coder() {
-  local values="${WORKDIR}/coder-values.yaml" installed daemons=3 extra=()
+  local values="${WORKDIR}/coder-values.yaml" installed daemons=3 extra=() wildcard=""
+  [ -n "${CUSTOM_DOMAIN:-}" ] && wildcard="*.${CUSTOM_DOMAIN}"
 
   # With a license, workspaces are built by the external provisioners
   # (install_provisioners), so coderd runs none and needs no permissions in
@@ -921,7 +933,8 @@ install_coder() {
   fi
   cp "${SCRIPT_DIR}/coder-values.yaml" "$values"
   sed -i \
-    -e "s|AIDLC_ACCESS_URL|https://${CLOUDFRONT_DOMAIN}|g" \
+    -e "s|AIDLC_ACCESS_URL|https://${ACCESS_HOST}|g" \
+    -e "s|AIDLC_WILDCARD_ACCESS_URL|${wildcard}|g" \
     -e "s|AIDLC_AWS_REGION|${REGION}|g" \
     -e "s|AIDLC_CLUSTER_NAME|${CLUSTER}|g" \
     -e "s|AIDLC_LB_SUBNETS|${PRIVATE_SUBNET_1},${PRIVATE_SUBNET_2}|g" \
@@ -1316,6 +1329,103 @@ wait_image_build() {
   log "Workspace images for ${REPOSITORY_COMMIT} are built"
 }
 
+# Make sure GITOPS_TOKEN holds a valid API token of the GITOPS_USER service
+# account (template-admin to push templates, user-admin to set group quotas),
+# kept in the GITOPS_TOKEN_SECRET secret. A missing or invalid token is
+# replaced, signed in as the first admin.
+ensure_gitops_token() {
+  local token org token_file="${WORKDIR}/gitops-token"
+  start_port_forward
+  token="$(kubectl -n "$NAMESPACE" get secret "$GITOPS_TOKEN_SECRET" \
+    -o jsonpath='{.data.token}' 2> /dev/null | base64 -d 2> /dev/null || true)"
+  if [ -n "$token" ] && curl -fs -o /dev/null -H "Coder-Session-Token: ${token}" "${CODER_API}/api/v2/users/me"; then
+    GITOPS_TOKEN="$token"
+    log "Using the ${GITOPS_USER} API token"
+    return 0
+  fi
+
+  coder_login || { echo "ERROR: can't create the ${GITOPS_USER} API token without signing in to Coder." >&2; return 1; }
+  if ! coder_api GET "/api/v2/users/${GITOPS_USER}" > /dev/null 2>&1; then
+    org="$(coder_api GET /api/v2/organizations | jq -r '[.[] | select(.is_default)][0].id // empty')"
+    [ -n "$org" ] || { echo "ERROR: no default Coder organization." >&2; return 1; }
+    log "Creating the ${GITOPS_USER} service account"
+    coder_api POST /api/v2/users "$(jq -cn --arg u "$GITOPS_USER" --arg o "$org" \
+      '{username: $u, name: "AI-DLC GitOps", service_account: true, organization_ids: [$o],
+        roles: ["template-admin", "user-admin"]}')" > /dev/null
+  fi
+  log "Creating an API token for ${GITOPS_USER}"
+  (
+    umask 077
+    coder_api POST "/api/v2/users/${GITOPS_USER}/keys/tokens" \
+      "$(jq -cn --arg n "gitops-$(date +%Y%m%d%H%M%S)" '{token_name: $n, lifetime: 31536000000000000}')" |
+      jq -je '.key // error("the response has no key")' > "$token_file"
+  )
+  coder_logout
+  kubectl -n "$NAMESPACE" create secret generic "$GITOPS_TOKEN_SECRET" \
+    --from-file=token="$token_file" --dry-run=client -o yaml | kubectl apply -f - > /dev/null
+  GITOPS_TOKEN="$(cat "$token_file")"
+  rm -f "$token_file"
+}
+
+# Workspace quota (Premium): every member gets WORKSPACE_QUOTA credits
+# through the Everyone group, whose ID is the organization ID. A workspace
+# costs its vCPUs (templates/modules/aidlc-workspace).
+apply_workspace_quota() {
+  local org
+  CODER_SESSION_TOKEN="$GITOPS_TOKEN"
+  org="$(coder_api GET /api/v2/organizations | jq -r '[.[] | select(.is_default)][0].id // empty')"
+  [ -n "$org" ] || { echo "ERROR: no default Coder organization." >&2; return 1; }
+  log "Setting the Everyone group's workspace quota to ${WORKSPACE_QUOTA}"
+  coder_api PATCH "/api/v2/groups/${org}" "$(jq -cn --argjson q "$WORKSPACE_QUOTA" '{quota_allowance: $q}')" > /dev/null
+  CODER_SESSION_TOKEN=""
+}
+
+templates_terraform() {
+  local subdomain=false
+  [ -n "${CUSTOM_DOMAIN:-}" ] && subdomain=true
+  env TF_IN_AUTOMATION=1 \
+    TF_VAR_coder_url="$CODER_API" \
+    TF_VAR_coder_token="$GITOPS_TOKEN" \
+    TF_VAR_repository_commit="$REPOSITORY_COMMIT" \
+    TF_VAR_image_repository_prefix="$IMAGE_REPOSITORY_PREFIX" \
+    TF_VAR_aws_region="$REGION" \
+    TF_VAR_prebuild_instances="$PREBUILDS_PER_TEMPLATE" \
+    TF_VAR_prebuild_schedule="$PREBUILD_SCHEDULE" \
+    TF_VAR_prebuild_timezone="$PREBUILD_TIMEZONE" \
+    TF_VAR_subdomain_apps="$subdomain" \
+    terraform -chdir="${WORKDIR}/templates" "$@"
+}
+
+# Push the workspace templates (templates/main.tf, Terraform state in
+# TF_STATE_BUCKET) as GITOPS_USER, over the port-forward. Each deployed
+# commit becomes the active template version; prebuilds follow it. Without
+# a license there are no external provisioners, prebuilds or quotas, so
+# templates are left to the admin.
+sync_templates() {
+  local dir="${WORKDIR}/templates"
+  if ! has_license; then
+    log "No Coder license: the workspace templates (Premium: prebuilds, quotas) are not pushed."
+    return 0
+  fi
+  ensure_gitops_token
+  apply_workspace_quota
+
+  rm -rf "$dir"
+  cp -R "${SCRIPT_DIR}/../templates" "$dir"
+  rm -rf "${dir}/.terraform"
+  bash "${dir}/vendor-module.sh"
+  log "Pushing the workspace templates for ${REPOSITORY_COMMIT}"
+  templates_terraform init -input=false -no-color \
+    -backend-config="bucket=${TF_STATE_BUCKET}" \
+    -backend-config="key=${TEMPLATES_STATE_KEY}" \
+    -backend-config="region=${REGION}" \
+    -backend-config="use_lockfile=true" \
+    -backend-config="encrypt=true"
+  # A template version can fail on a transient provisioner error; retry once.
+  retry 2 30 templates_terraform apply -input=false -no-color -auto-approve
+  GITOPS_TOKEN=""
+}
+
 publish_parameters() {
   local name value
   while read -r name value; do
@@ -1324,7 +1434,7 @@ publish_parameters() {
   done << EOF
 cluster-name ${CLUSTER}
 region ${REGION}
-coder-url https://${CLOUDFRONT_DOMAIN}
+coder-url https://${ACCESS_HOST}
 coder-version ${CODER_VERSION}
 repository-commit ${REPOSITORY_COMMIT}
 EOF
@@ -1334,8 +1444,10 @@ deploy() {
   require_env REGION CLUSTER STACK_NAME ENVIRONMENT_NAME CODER_VERSION CODER_REPLICAS \
     VPC_CIDR PRIVATE_SUBNET_1 PRIVATE_SUBNET_2 DB_CLUSTER_ID DB_HOST DB_PORT DB_NAME \
     DB_MASTER_USERNAME DB_MASTER_PASSWORD CODER_ADMIN_EMAIL CODER_ADMIN_USERNAME \
-    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN REPOSITORY_COMMIT \
-    KMS_KEY_ARN SERVICE_CIDR WORKSPACE_MAX_VCPUS PROVISIONER_REPLICAS
+    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN ACCESS_HOST \
+    REPOSITORY_COMMIT KMS_KEY_ARN SERVICE_CIDR WORKSPACE_MAX_VCPUS PROVISIONER_REPLICAS \
+    IMAGE_REPOSITORY_PREFIX WORKSPACE_QUOTA PREBUILDS_PER_TEMPLATE PREBUILD_SCHEDULE \
+    PREBUILD_TIMEZONE TF_STATE_BUCKET
 
   update_kubeconfig
   prepare_namespaces
@@ -1349,10 +1461,11 @@ deploy() {
   apply_license
   install_provisioners
   check_workspace_egress
+  wait_image_build
+  sync_templates
   stop_port_forward
   connect_cloudfront
   check_health
-  wait_image_build
   publish_parameters
 }
 

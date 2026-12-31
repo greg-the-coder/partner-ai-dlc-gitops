@@ -3,7 +3,8 @@
 #
 # deploy/coder-deploy.sh replaces these placeholders before installing, and
 # sets coder.replicaCount (2 or more with a Premium license, otherwise 1):
-#   AIDLC_ACCESS_URL    https://<CloudFront domain>
+#   AIDLC_ACCESS_URL    https://<custom domain or CloudFront domain>
+#   AIDLC_WILDCARD_ACCESS_URL  *.<custom domain> (subdomain apps), or empty
 #   AIDLC_AWS_REGION    stack Region (signs the RDS IAM auth tokens)
 #   AIDLC_CLUSTER_NAME  EKS cluster name (load balancer tags)
 #   AIDLC_LB_SUBNETS    the stack's two private subnet IDs
@@ -15,6 +16,8 @@ coder:
   env:
     - name: CODER_ACCESS_URL
       value: "AIDLC_ACCESS_URL"
+    - name: CODER_WILDCARD_ACCESS_URL
+      value: "AIDLC_WILDCARD_ACCESS_URL"
     # Passwordless database access: coderd signs in as the coder_iam role with
     # short-lived RDS IAM auth tokens from EKS Pod Identity.
     - name: CODER_PG_CONNECTION_URL

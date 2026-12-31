@@ -207,30 +207,23 @@ Notes:
 
 ## Workspace Templates
 
-Templates live in [`templates/`](./templates) and are deployed via Terraform + the Coder
-provider (see [GitOps Workflow](#gitops-workflow)). Each template's `description` and
+Templates live in [`templates/`](./templates) and are pushed by the deployment job with the
+Coder Terraform provider (see [GitOps Workflow](#gitops-workflow)). Each template's `description` and
 `README.md` describe its capabilities so Coder Agents can pick the right environment.
 
 | Template | Display Name | Best for |
 |----------|--------------|----------|
-| `awshp-k8s-challenge-agent` | AWS Workshop - AI Agent Development | Build & deploy AI agents to AWS. Pre-loaded agent frameworks (Strands, LangGraph, LangChain, LlamaIndex, Lyzr), AWS CDK/CLI + Bedrock. Optimized for Coder Agents. |
-| `awshp-k8s-base-claudecode` | AWS Workshop — Kubernetes with Claude Code | Claude Code AI assistant with task automation. |
-| `awshp-k8s-base-codex` | AWS Workshop — Kubernetes with OpenAI Codex | OpenAI Codex CLI (GPT-5.6 Sol via the Coder AI Gateway) for interactive development. |
-| `awshp-k8s-base-kirocli` | AWS Workshop — Kubernetes with Kiro CLI | Kiro CLI AI assistant for interactive development. |
+| `awshp-k8s-challenge-agent` | AI Agent Development | Build AI agents for AWS (Strands, LangGraph, LangChain, LlamaIndex, Bedrock AgentCore) in Jupyter and code-server. The only template Coder Agents can use. |
+| `awshp-k8s-base-claudecode` | Claude Code | Claude Code through the Coder AI Gateway (Claude on Amazon Bedrock). |
+| `awshp-k8s-base-codex` | OpenAI Codex | OpenAI Codex CLI through the Coder AI Gateway (OpenAI models on Amazon Bedrock). |
+| `awshp-k8s-base-kirocli` | Kiro CLI | Kiro CLI and the Kiro IDE link. |
 
-All templates support three compute lanes via the **Compute Lane** parameter,
-with EFS-backed persistent home directories in every lane:
-
-- **Fargate** (default) — serverless, Firecracker microVM isolation.
-- **EC2 Spot** — auto-scaled by EKS Auto Mode; lower cost; allows larger workloads.
-- **AWS Nitro Sandbox** — each workspace Pod runs in its own hardware-isolated
-  Nitro Sandbox (a microVM with its own kernel) via the `isolated-sandbox`
-  RuntimeClass on a dedicated on-demand NodePool (`coder-ws-nitro`). This lane
-  provides the strongest workload isolation and requires EKS **Auto Mode on
-  Kubernetes 1.36+** (the cluster defaults to 1.37) and the `aws-efs-csi-driver`
-  add-on **≥ 3.5.0** for the EFS home. Network egress uses the deployment's
-  existing controls — this lane adds kernel isolation only, not a network
-  boundary.
+All four share [`templates/modules/aidlc-workspace`](./templates/modules/aidlc-workspace): each
+workspace is a Deployment in its own EC2 Nitro sandbox (`isolated-sandbox` RuntimeClass, `nitro-sandbox`
+node pool) with an encrypted EBS home volume (`coder-ws-gp3`, resizable), code-server, and a
+**CPU** parameter of 2, 4 or 8 vCPUs (4 GiB of memory per vCPU). Each template has a **Standard**
+preset with `PrebuildsPerTemplate` prebuilt workspaces, so a new workspace is usually claimed
+rather than built.
 
 The **Claude Code**, **Codex**, and **Kiro CLI** templates connect to the
 [Agent Toolkit for AWS](https://aws.amazon.com/products/developer-tools/agent-toolkit-for-aws/)
@@ -238,7 +231,7 @@ The **Claude Code**, **Codex**, and **Kiro CLI** templates connect to the
 access (`call_aws`), live AWS documentation/API-reference search,
 runtime-discoverable skills, and a sandboxed Python tool. In the workspaces the
 server is reached over stdio via `uvx mcp-proxy-for-aws` (SigV4), signed with
-the pod's IRSA credentials. This replaces the former per-assistant set of
+the workspace's EKS Pod Identity credentials. This replaces the former per-assistant set of
 [AWS Labs MCP servers](https://github.com/awslabs/mcp) (IaC, pricing,
 Serverless, CloudWatch), which AWS now supersedes with the Agent Toolkit.
 
@@ -248,8 +241,8 @@ Serverless, CloudWatch), which AWS now supersedes with the Agent Toolkit.
 > skills. Per-user OAuth 2.1 (AWS Sign-in) is **not** usable for a server-side
 > Coder MCP server: AWS Sign-in's Dynamic Client Registration only accepts
 > allow-listed redirect URIs (localhost + specific SaaS vendors), so Coder's
-> callback is rejected. Full AWS **API** access lives in the workspace lanes,
-> where `mcp-proxy-for-aws` signs requests with the pod's IRSA identity (SigV4).
+> callback is rejected. Full AWS **API** access lives in the workspaces,
+> where `mcp-proxy-for-aws` signs requests with the workspace's Pod Identity credentials (SigV4).
 > See `agent-toolkit/README.md`.
 
 ## Prerequisites
@@ -269,10 +262,13 @@ One CloudFormation stack per environment, [`infrastructure/aidlc-platform.yaml`]
 | Cluster | EKS Auto Mode `aidlc-<EnvironmentName>` owned by CloudFormation (access entries, Pod Identity, control plane logs) |
 | Database | Aurora PostgreSQL 17 Serverless v2, IAM authentication, optional reader in the second zone, final snapshot on delete |
 | Coder | Helm chart `CoderVersion` (default 2.40.4), `ControlPlaneReplicas` replicas across both zones with a license, first admin created by the job, license applied from Secrets Manager |
-| Access | CloudFront → VPC origin → internal NLB (restricted to CloudFront's origin-facing ranges) |
+| Access | CloudFront → VPC origin → internal NLB (restricted to CloudFront's origin-facing ranges). Optional `CustomDomain` (and `*.CustomDomain` for subdomain apps) with an ACM certificate in us-east-1 (`CustomDomainCertificateArn`); `CustomDomainHostedZoneId` creates the Route 53 records, otherwise create the `CustomDomainDnsRecords` output yourself |
 | Images | ECR `aidlc-<EnvironmentName>/coder-workspace-*`, tagged with `RepositoryCommit` |
 | Workspaces | Namespace `coder-ws`, each workspace in an EC2 Nitro sandbox (`runtimeClassName: isolated-sandbox`, enforced) on the `nitro-sandbox` node pool (m7a/m6a, capped at `WorkspaceMaxVcpus`); home volumes on the default `coder-ws-gp3` StorageClass (encrypted EBS) |
 | Provisioners | With a license, `ProvisionerReplicas` external provisioners (`coder-provisioner` chart) build workspaces; coderd runs none |
+| Templates | With a license, the job pushes the four [workspace templates](#workspace-templates) as the `aidlc-gitops` service account, a new active version per `RepositoryCommit`; every user can use them |
+| Prebuilds | `PrebuildsPerTemplate` (default 1) per template; `PrebuildSchedule` `business-hours` (07:00–19:00 Monday–Friday in `PrebuildTimezone`, none otherwise) or `always` |
+| Quota | `WorkspaceQuotaPerUser` (default 16) vCPUs of workspaces per user, through the Everyone group |
 | Egress | Workspaces reach the internet but not the VPC, Service range or instance metadata. The `coder.com/egress=allowlist` label (Anthropic, GitHub and the Coder URL only) is not enforced inside Nitro sandboxes yet ([Phase 2 results](./spikes/phase2/RESULTS.md)) |
 | Workspace AWS access | `WorkspaceAwsAccess`: `none`, `bedrock` (Bedrock models plus read-only AWS) or `workshop` (adds lab services and `aidlc-<EnvironmentName>-lab-*` roles under a permissions boundary) |
 | Workshop role | `aidlc-workshop-<EnvironmentName>` for attendees' console and `kubectl` (read-only, no secrets), assumable by `WorkshopRoleTrustedPrincipalArns` |
@@ -303,7 +299,7 @@ Update the stack with new parameter values:
 
 - `CoderVersion`: patch releases roll replica by replica; a minor upgrade snapshots Aurora, stops coderd, runs the migrations and starts again (a few minutes of downtime). Downgrades are refused.
 - `KubernetesVersion`: CloudFormation upgrades the cluster one minor version at a time.
-- `RepositoryCommit`: rebuilds the images and re-runs the deployment job from that commit.
+- `RepositoryCommit`: rebuilds the images, re-runs the deployment job from that commit and pushes new template versions.
 
 ### Access
 
@@ -311,18 +307,20 @@ Stack outputs: `CoderURL`, `CoderAdminUsername` and `CoderAdminPasswordSecretArn
 
 ## GitOps Workflow
 
-Templates are versioned by Git SHA and applied with the Coder Terraform provider. The stack
-runs [`templates/templates_gitops.sh`](./templates/templates_gitops.sh) automatically;
-template metadata (name, display name, description, icon, image, EFS id) is defined in
-[`templates/template_versions.tf`](./templates/template_versions.tf).
+The deployment job applies [`templates/main.tf`](./templates/main.tf) (Coder `coderd`
+Terraform provider, state in the stack's Terraform state bucket) after copying the shared
+module into each template with [`templates/vendor-module.sh`](./templates/vendor-module.sh).
+Template versions are named after `RepositoryCommit` and use that commit's images. To
+change a template, commit to the repository and update the stack's `RepositoryCommit`;
+edits made in the Coder UI are replaced by the next deployment.
+
+To check a template locally:
 
 ```bash
-# Manual template update
-cd templates/
-export TF_VAR_coder_url="https://your-coder-url"
-export TF_VAR_coder_token="your-session-token"
-export TF_VAR_coder_gitsha="$(git log -1 --format=%H)"
-terraform apply -auto-approve
+cd templates
+./vendor-module.sh
+terraform -chdir=awshp-k8s-with-claude-code init -backend=false
+terraform -chdir=awshp-k8s-with-claude-code validate
 ```
 
 ## Architecture Summary
@@ -396,9 +394,8 @@ filesystem; validate on a dedicated test filesystem first when possible.
 |---------|--------|
 | Stack creation fails | `/aidlc/<EnvironmentName>/deploy` and `/aidlc/<EnvironmentName>/image-build` log groups; VPC and EIP quotas |
 | Cannot reach `CoderURL` | CloudFront status is `Deployed`; NLB target health; `kubectl get pods -n coder` |
-| Workspace won't start | Fargate profile is `ACTIVE`; `kubectl get sc` shows `efs-static`; EFS mount targets healthy; `kubectl get pvc -n coder-ws` |
-| Spot-lane workspace stuck `Pending` | `kubectl get nodepool coder-ws-spot`; confirm EKS Auto Mode can launch Spot capacity in the AZs; pod carries the `coder.workspace/lane=spot` toleration; Spot capacity available for the requested instance types |
-| Workspace image pull error / `ImagePullBackOff` | Step 1 image pipeline ran successfully; each `<EKSClusterName>/coder-workspace-*` ECR repo has a `latest` image; `EKSClusterName` and Region match between both stacks |
+| Workspace won't start | Workspace build log in Coder; `kubectl get pods,pvc -n coder-ws`; `kubectl get nodeclaims` (the `nitro-sandbox` pool launches a node in about 5 minutes); `WorkspaceMaxVcpus` and the user's quota |
+| Workspace image pull error / `ImagePullBackOff` | The `/aidlc/<EnvironmentName>/image-build` build for `RepositoryCommit` succeeded; ECR `aidlc-<EnvironmentName>/coder-workspace-*` has that tag |
 | Coder Agent model errors | Bedrock model access in us-east-1; provider config via `/api/v2/ai/providers`; Amazon Bedrock API key secret populated |
 
 ## Cleanup

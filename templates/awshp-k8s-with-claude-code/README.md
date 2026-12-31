@@ -1,17 +1,17 @@
 ---
-display_name: AWS Workshop - Kubernetes with Claude Code
-description: Fargate Claude Code workspace routed through the Coder AI Gateway, with the Agent Toolkit for AWS MCP Server, AWS CLI/CDK, Node.js, and Amazon Bedrock access.
+display_name: Claude Code
+description: Claude Code workspace in an EC2 Nitro sandbox, routed through the Coder AI Gateway, with the Agent Toolkit for AWS MCP Server, AWS CLI/CDK, Node.js, and Amazon Bedrock access.
 icon: ../../../site/static/icon/k8s.png
 maintainer_github: coder
 verified: true
-tags: [kubernetes, fargate, ai, claude, claude-code, coder-ai-gateway, bedrock]
+tags: [kubernetes, nitro-sandbox, ai, claude, claude-code, coder-ai-gateway, bedrock]
 ---
 
 # Kubernetes with Claude Code
 
-A serverless Coder workspace running on **AWS Fargate** with the
+A Coder workspace in an **EC2 Nitro sandbox** on Amazon EKS with the
 [Claude Code](https://coder.com/docs/claude-code) AI assistant. The home directory is
-persisted on **Amazon EFS** so work survives workspace restarts.
+persisted on **Amazon EBS** so work survives workspace restarts.
 
 ## Capabilities
 
@@ -22,9 +22,9 @@ persisted on **Amazon EFS** so work survives workspace restarts.
   interactive CLI rather than a Tasks web app.
 - **Coder AI Gateway** routing — Claude Code *and* the notebook SDKs send every model
   request through the **Coder AI Gateway**
-  (`ANTHROPIC_BASE_URL = <access_url>/api/v2/ai-gateway/bedrock`), authenticated with the
+  (`ANTHROPIC_BASE_URL = <access_url>/api/v2/ai-gateway/bedrock-claude-sonnet`), authenticated with the
   user's Coder session token. The gateway forwards to the admin-configured Amazon Bedrock
-  provider (default **Claude Opus 4.6**, `global.anthropic.claude-opus-4-6-v1`) using the
+  provider (default **Claude Sonnet 5.6**, `us.anthropic.claude-sonnet-5-6`) using the
   control plane's centrally-held credentials — no AWS keys or `CLAUDE_CODE_USE_BEDROCK` in
   the workspace — so all usage is governed and observable by the **Coder AI Governance
   Add-On** (prompts, spend, and tool calls appear in Coder AI Session logs).
@@ -36,9 +36,9 @@ persisted on **Amazon EFS** so work survives workspace restarts.
   remote endpoint provides AWS API access (`call_aws`), live AWS
   documentation/API-reference search, runtime-discoverable skills, and a
   sandboxed Python tool — superseding the former AWS Labs servers (IaC,
-  pricing, Serverless, CloudWatch). Calls use the workspace IAM role (IRSA).
+  pricing, Serverless, CloudWatch). Calls use the workspace's EKS Pod Identity credentials.
   > SigV4 (local proxy) is used in the workspace because it is headless and
-  > already carries IRSA credentials; the org-level Coder Agents chat connects to
+  > already has Pod Identity credentials; the org-level Coder Agents chat connects to
   > the same AWS MCP Server anonymously for docs + skills (OAuth is not usable
   > for a server-side MCP registration — AWS Sign-in DCR rejects its callback
   > URL). An earlier remote `aws-mcp`
@@ -50,12 +50,12 @@ The template points the Python agent SDKs at the **Coder AI Gateway** (via agent
 `coder_env`) so notebook LLM calls are governed by the **Coder AI Governance Add-On** too.
 The agent kernel (`Python (Agents)`) inherits:
 
-- `ANTHROPIC_BASE_URL` → `<access_url>/api/v2/ai-gateway/bedrock`
-- `OPENAI_BASE_URL` → `<access_url>/api/v2/ai-gateway/openai-compat/v1`
+- `ANTHROPIC_BASE_URL` → `<access_url>/api/v2/ai-gateway/bedrock-claude-sonnet`
+- `OPENAI_BASE_URL` → `<access_url>/api/v2/ai-gateway/bedrock-mantle/v1`
 
 - `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` → the user's Coder session token
 
-> The path segment (`bedrock` / `openai-compat`) is the **AI Gateway provider name**
+> The path segment (`bedrock-claude-sonnet` / `bedrock-mantle`) is the **AI Gateway provider name**
 > from `ai-providers/`, not the API type — the gateway routes
 > `/api/v2/ai-gateway/<provider-name>/`.
 
@@ -65,11 +65,11 @@ config:
 ```python
 # Anthropic protocol -> gateway -> Bedrock provider
 from langchain_anthropic import ChatAnthropic
-llm = ChatAnthropic(model="global.anthropic.claude-opus-4-6-v1")
+llm = ChatAnthropic(model="us.anthropic.claude-sonnet-5-6")
 
 # OpenAI protocol -> gateway -> Bedrock (OpenAI-compatible) provider
 from langchain_openai import ChatOpenAI
-llm = ChatOpenAI(model="us.openai.gpt-5.6-sol")   # or "us.xai.grok-4.6"
+llm = ChatOpenAI(model="openai.gpt-5.6-terra")
 ```
 
 > **Bedrock SigV4 is not gateway-routable.** The AI Gateway only exposes OpenAI- and
@@ -86,30 +86,31 @@ llm = ChatOpenAI(model="us.openai.gpt-5.6-sol")   # or "us.xai.grok-4.6"
 - Python 3
 
 ## Runtime & infrastructure
-- **Compute lanes (`Compute Lane` parameter):**
-  - `fargate` (default) — serverless AWS Fargate, Firecracker microVM isolation; no nodes to manage.
-  - `spot` — EKS Auto Mode EC2 Spot NodePool (`coder-ws-spot`); auto-scaled, low cost.
-  - `nitro` — **AWS Nitro Sandbox** (`isolated-sandbox` RuntimeClass) on a dedicated on-demand NodePool (`coder-ws-nitro`): each workspace Pod runs in its own hardware-isolated microVM with its own kernel — the strongest per-workspace isolation, ideal for untrusted or agent-generated code. Requires EKS Auto Mode on Kubernetes 1.36+; egress uses the deployment's existing network controls.
-  - **Choosing a lane:** see the [compute-lane comparison](../../README.md#choosing-a-lane) for each lane's benefits, trade-offs, and when to use it.
-- **Storage:** Amazon EFS access point mounted at `/home/coder` (`ReadWriteMany`, persistent)
+
+- **Compute:** a Kubernetes Deployment in its own **EC2 Nitro sandbox** (`isolated-sandbox`
+  RuntimeClass) on the `nitro-sandbox` node pool: a hardware-isolated microVM with its own
+  kernel, suited to untrusted or agent-generated code. Requests equal limits; Auto Mode keeps
+  the node while the workspace runs.
+- **Storage:** an encrypted EBS volume (`coder-ws-gp3`, `ReadWriteOncePod`) at `/home/coder`;
+  it persists across restarts and can be grown.
+- **Prebuilds:** the **Standard** preset keeps the stack's `PrebuildsPerTemplate` workspaces
+  ready (business hours by default), so a new workspace is usually claimed, not built.
+- **Cost:** each vCPU counts as one quota credit against the user's `WorkspaceQuotaPerUser`.
 - **Image:** [`images/coder-workspace-claude-code/Dockerfile`](../../images/coder-workspace-claude-code/Dockerfile)
 
 ## Parameters
 
-| Parameter | Default | Range |
-|-----------|---------|-------|
-| CPU cores | 4 | 2–8 |
-| Memory (GB) | 8 | 4–16 |
-| Compute Lane | fargate | fargate / spot / nitro |
-
-Storage is provisioned automatically via EFS; there is no disk-size parameter.
+| Parameter | Default | Options |
+|-----------|---------|---------|
+| Workspace size | 4 vCPU, 16 GiB | 2 vCPU/8 GiB, 4 vCPU/16 GiB, 8 vCPU/32 GiB |
+| Home volume (GiB) | 30 | 10–500, can only grow |
 
 ## Notes
 - Tools installed outside `/home/coder` are part of the container image; rebuild the image to
   add system packages. Files under `/home/coder` persist across restarts.
 - The OpenAI client libraries (`openai`, `langchain-openai`, `llama-index-llms-openai`) used
   for the gateway's OpenAI-compatible path are baked into the shared base image
-  (`images/coder-workspace-base/Dockerfile`); rebuild the workspace images (Step 1 pipeline)
+  (`images/coder-workspace-base/Dockerfile`); rebuild the workspace images (a new `RepositoryCommit`)
   to pick them up on the pre-baked `Python (Agents)` kernel.
 - For building and deploying AI agents to AWS, the [`awshp-k8s-challenge-agent`](../awshp-k8s-challenge-agent)
   template ships the agent frameworks + AWS deploy tooling (also optimized for Coder Agents).

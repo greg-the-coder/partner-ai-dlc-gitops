@@ -1,17 +1,17 @@
 ---
-display_name: AWS Workshop - Kubernetes with OpenAI Codex
-description: Fargate OpenAI Codex CLI workspace routed through the Coder AI Gateway (GPT-5.6 Sol on Amazon Bedrock), with the Agent Toolkit for AWS MCP Server, AWS CLI/CDK, Node.js, and Amazon Bedrock access.
+display_name: OpenAI Codex
+description: OpenAI Codex CLI workspace in an EC2 Nitro sandbox, routed through the Coder AI Gateway (GPT-5.6 Terra on Amazon Bedrock), with the Agent Toolkit for AWS MCP Server, AWS CLI/CDK, Node.js, and Amazon Bedrock access.
 icon: ../../../site/static/icon/k8s.png
 maintainer_github: coder
 verified: true
-tags: [kubernetes, fargate, ai, openai, codex, coder-ai-gateway, bedrock]
+tags: [kubernetes, nitro-sandbox, ai, openai, codex, coder-ai-gateway, bedrock]
 ---
 
 # Kubernetes with OpenAI Codex
 
-A serverless Coder workspace running on **AWS Fargate** with the
+A Coder workspace in an **EC2 Nitro sandbox** on Amazon EKS with the
 [OpenAI Codex](https://github.com/openai/codex) CLI. The home directory is
-persisted on **Amazon EFS** so work survives workspace restarts. This mirrors the
+persisted on **Amazon EBS** so work survives workspace restarts. This mirrors the
 Claude Code template, swapping the assistant for Codex routed through the Coder AI
 Gateway.
 
@@ -21,11 +21,11 @@ Gateway.
 - **Codex** CLI (installed by the `coder-labs/codex` module), opened from the **Codex**
   app tile (a launcher `coder_app`) or the web terminal.
 - **Coder AI Gateway** routing — Codex sends every model request through the
-  **Coder AI Gateway** via the `openai-compat` provider
-  (`OPENAI_BASE_URL = <access_url>/api/v2/ai-gateway/openai-compat/v1`), authenticated
+  **Coder AI Gateway** via the `bedrock-mantle` provider
+  (`OPENAI_BASE_URL = <access_url>/api/v2/ai-gateway/bedrock-mantle/v1`), authenticated
   with the user's Coder session token (`OPENAI_API_KEY`). The gateway forwards to the
-  admin-configured Amazon Bedrock provider (default **GPT-5.6 Sol**,
-  `us.openai.gpt-5.6-sol`) using the control plane's centrally-held credentials — no AWS
+  admin-configured Amazon Bedrock provider (default **GPT-5.6 Terra**,
+  `openai.gpt-5.6-terra`) using the control plane's centrally-held credentials — no AWS
   keys in the workspace — so all usage is governed and observable by the **Coder AI
   Governance Add-On** (prompts, spend, and tool calls appear in Coder AI Session logs).
   > Requires Coder v2.32+ with the Coder AI Governance Add-On enabled on the deployment.
@@ -37,7 +37,7 @@ Gateway.
   access (`call_aws`), live docs/API-reference search, runtime-discoverable
   skills, and a sandboxed Python tool — superseding the former AWS Labs servers
   (IaC, pricing, Serverless, CloudWatch). The configuration
-  explicitly forwards the workspace IAM role (IRSA) variables to each MCP process;
+  explicitly forwards the workspace's EKS Pod Identity credentials variables to each MCP process;
   Codex 0.159.2 starts stdio MCP servers with only their configured environment, so
   forwarding is required for the proxy to obtain AWS credentials.
   > SigV4 (local proxy) is used in the workspace because it is headless; the
@@ -57,7 +57,7 @@ Bedrock-backed gateway. Non-obvious settings and why they are required:
 - `web_search = "disabled"` — Codex attaches a hosted `web_search` tool by default, which
   Amazon Bedrock's OpenAI endpoint rejects ("web search is not supported for this
   request"); disabling it lets turns complete.
-- `sandbox_mode = "danger-full-access"` — the workspace is an isolated Fargate microVM
+- `sandbox_mode = "danger-full-access"` — the workspace is an EC2 Nitro sandbox
   (already a sandbox) and lacks `bubblewrap`, which Codex's `workspace-write` OS sandbox
   requires; without this the shell/exec tool fails ("sandbox launcher lacks bwrap").
 - **Pinned Codex CLI (`0.159.2`)** — the template pins and tests the CLI version because
@@ -66,13 +66,13 @@ Bedrock-backed gateway. Non-obvious settings and why they are required:
   release does not contain the complete local package required by Codex's shared background
   daemon, so the template disables daemon auto-start and launches Codex with `--no-daemon`.
 
-> The path segment (`openai-compat`) is the **AI Gateway provider name** from
+> The path segment (`bedrock-mantle`) is the **AI Gateway provider name** from
 > `ai-providers/`, not the API type — the gateway routes `/api/v2/ai-gateway/<provider-name>/`.
 
 ### Known limitation — the `/model` command
 Codex's `/model` picker lists its built-in model lineup. This deployment routes through
 the Coder AI Gateway, which **only** serves the configured model
-(`us.openai.gpt-5.6-sol`), so selecting any other entry makes the gateway reject the
+(`openai.gpt-5.6-terra`), so selecting any other entry makes the gateway reject the
 request and **breaks the session**. Codex 0.159.2 exposes no supported setting to disable
 or restrict the picker, so as a stopgap the template writes a note into the workspace
 `AGENTS.md` telling the agent and the user not to use `/model` (changing the reasoning
@@ -86,7 +86,7 @@ OpenAI-protocol clients route through the gateway with no extra config:
 ```python
 # OpenAI protocol -> gateway -> Bedrock (OpenAI-compatible) provider
 from langchain_openai import ChatOpenAI
-llm = ChatOpenAI(model="us.openai.gpt-5.6-sol")   # or "us.xai.grok-4.6"
+llm = ChatOpenAI(model="openai.gpt-5.6-terra")
 ```
 
 > **Bedrock SigV4 is not gateway-routable.** The AI Gateway only exposes OpenAI- and
@@ -101,25 +101,26 @@ llm = ChatOpenAI(model="us.openai.gpt-5.6-sol")   # or "us.xai.grok-4.6"
 - Python 3
 
 ## Runtime & infrastructure
-- **Compute lanes (`Compute Lane` parameter):**
-  - `fargate` (default) — serverless AWS Fargate, Firecracker microVM isolation; no nodes to manage.
-  - `spot` — EKS Auto Mode EC2 Spot NodePool (`coder-ws-spot`); auto-scaled, low cost.
-  - `nitro` — **AWS Nitro Sandbox** (`isolated-sandbox` RuntimeClass) on a dedicated on-demand NodePool (`coder-ws-nitro`): each workspace Pod runs in its own hardware-isolated microVM with its own kernel — the strongest per-workspace isolation, ideal for untrusted or agent-generated code. Requires EKS Auto Mode on Kubernetes 1.36+; egress uses the deployment's existing network controls.
-  - **Choosing a lane:** see the [compute-lane comparison](../../README.md#choosing-a-lane) for each lane's benefits, trade-offs, and when to use it.
-- **Storage:** Amazon EFS access point mounted at `/home/coder` (`ReadWriteMany`, persistent)
+
+- **Compute:** a Kubernetes Deployment in its own **EC2 Nitro sandbox** (`isolated-sandbox`
+  RuntimeClass) on the `nitro-sandbox` node pool: a hardware-isolated microVM with its own
+  kernel, suited to untrusted or agent-generated code. Requests equal limits; Auto Mode keeps
+  the node while the workspace runs.
+- **Storage:** an encrypted EBS volume (`coder-ws-gp3`, `ReadWriteOncePod`) at `/home/coder`;
+  it persists across restarts and can be grown.
+- **Prebuilds:** the **Standard** preset keeps the stack's `PrebuildsPerTemplate` workspaces
+  ready (business hours by default), so a new workspace is usually claimed, not built.
+- **Cost:** each vCPU counts as one quota credit against the user's `WorkspaceQuotaPerUser`.
 - **Image:** reuses the Claude Code workspace image
   ([`images/coder-workspace-claude-code/Dockerfile`](../../images/coder-workspace-claude-code/Dockerfile)),
   which already ships Node.js/npm/uv and the pre-warmed uv cache Codex + the MCP servers need.
 
 ## Parameters
 
-| Parameter | Default | Range |
-|-----------|---------|-------|
-| CPU cores | 2 | 2–8 |
-| Memory (GB) | 4 | 4–16 |
-| Compute Lane | fargate | fargate / spot / nitro |
-
-Storage is provisioned automatically via EFS; there is no disk-size parameter.
+| Parameter | Default | Options |
+|-----------|---------|---------|
+| Workspace size | 2 vCPU, 8 GiB | 2 vCPU/8 GiB, 4 vCPU/16 GiB, 8 vCPU/32 GiB |
+| Home volume (GiB) | 30 | 10–500, can only grow |
 
 ## Notes
 - Tools installed outside `/home/coder` are part of the container image; rebuild the image to

@@ -1,17 +1,17 @@
 ---
-display_name: AWS Workshop - Kubernetes with Kiro CLI
-description: Fargate workspace with the Kiro CLI AI assistant, the Agent Toolkit for AWS MCP Server, AWS CLI/CDK, Node.js, and Amazon Bedrock access.
+display_name: Kiro CLI
+description: EC2 Nitro sandbox workspace with the Kiro CLI AI assistant, the Agent Toolkit for AWS MCP Server, AWS CLI/CDK, Node.js, and Amazon Bedrock access.
 icon: ../../../site/static/icon/k8s.png
 maintainer_github: coder
 verified: true
-tags: [kubernetes, fargate, ai, kiro, kiro-cli, bedrock, mcp]
+tags: [kubernetes, nitro-sandbox, ai, kiro, kiro-cli, bedrock, mcp]
 ---
 
 # Kubernetes with Kiro CLI
 
-A serverless Coder workspace running on **AWS Fargate** with the
+A Coder workspace in an **EC2 Nitro sandbox** on Amazon EKS with the
 [Kiro CLI](https://kiro.dev/docs) AI assistant. The home directory is persisted on
-**Amazon EFS** so installed tools and work survive workspace restarts.
+**Amazon EBS** so installed tools and work survive workspace restarts.
 
 ## Capabilities
 
@@ -24,37 +24,38 @@ A serverless Coder workspace running on **AWS Fargate** with the
   One managed, remote endpoint provides AWS API access (`call_aws`), live AWS
   documentation/API-reference search, runtime-discoverable skills, and a
   sandboxed Python tool — superseding the former AWS Labs servers
-  (docs, IaC, pricing, Serverless, CloudWatch). Calls use the workspace IAM role (IRSA).
+  (docs, IaC, pricing, Serverless, CloudWatch). Calls use the workspace's EKS Pod Identity credentials.
 - **Amazon Bedrock** access via the workspace IAM role
 
 ### Developer environment
 - **code-server** (VS Code in the browser)
-- One-click **Kiro CLI** authentication app (`kiro-auth`)
+- **Kiro CLI** app tile
 - Web terminal
 - Node.js 20 LTS, AWS CLI v2, AWS CDK
 
 ## Runtime & infrastructure
-- **Compute lanes (`Compute Lane` parameter):**
-  - `fargate` (default) — serverless AWS Fargate, Firecracker microVM isolation; no nodes to manage.
-  - `spot` — EKS Auto Mode EC2 Spot NodePool (`coder-ws-spot`); auto-scaled, low cost.
-  - `nitro` — **AWS Nitro Sandbox** (`isolated-sandbox` RuntimeClass) on a dedicated on-demand NodePool (`coder-ws-nitro`): each workspace Pod runs in its own hardware-isolated microVM with its own kernel — the strongest per-workspace isolation, ideal for untrusted or agent-generated code. Requires EKS Auto Mode on Kubernetes 1.36+; egress uses the deployment's existing network controls.
-  - **Choosing a lane:** see the [compute-lane comparison](../../README.md#choosing-a-lane) for each lane's benefits, trade-offs, and when to use it.
-- **Storage:** Amazon EFS access point mounted at `/home/coder` (`ReadWriteMany`, persistent)
+
+- **Compute:** a Kubernetes Deployment in its own **EC2 Nitro sandbox** (`isolated-sandbox`
+  RuntimeClass) on the `nitro-sandbox` node pool: a hardware-isolated microVM with its own
+  kernel, suited to untrusted or agent-generated code. Requests equal limits; Auto Mode keeps
+  the node while the workspace runs.
+- **Storage:** an encrypted EBS volume (`coder-ws-gp3`, `ReadWriteOncePod`) at `/home/coder`;
+  it persists across restarts and can be grown.
+- **Prebuilds:** the **Standard** preset keeps the stack's `PrebuildsPerTemplate` workspaces
+  ready (business hours by default), so a new workspace is usually claimed, not built.
+- **Cost:** each vCPU counts as one quota credit against the user's `WorkspaceQuotaPerUser`.
 - **Image:** [`images/coder-workspace-kiro-cli/Dockerfile`](../../images/coder-workspace-kiro-cli/Dockerfile)
 
 ## Parameters
 
-| Parameter | Default | Range |
-|-----------|---------|-------|
-| CPU cores | 2 | 2–8 |
-| Memory (GB) | 4 | 4–16 |
-| Compute Lane | fargate | fargate / spot / nitro |
-
-Storage is provisioned automatically via EFS; there is no disk-size parameter.
+| Parameter | Default | Options |
+|-----------|---------|---------|
+| Workspace size | 4 vCPU, 16 GiB | 2 vCPU/8 GiB, 4 vCPU/16 GiB, 8 vCPU/32 GiB |
+| Home volume (GiB) | 30 | 10–500, can only grow |
 
 ## Getting started
 1. Create a workspace from this template.
-2. Click the **Kiro CLI** (authenticate) app to log in.
+2. Open the **Kiro CLI** app and sign in.
 3. Open code-server or Kiro and use `kiro-cli chat` in the terminal.
 
 ## Notes
