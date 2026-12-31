@@ -273,7 +273,7 @@ One CloudFormation stack per environment, [`infrastructure/aidlc-platform.yaml`]
 | Images | ECR `aidlc-<EnvironmentName>/coder-workspace-*`, tagged with `RepositoryCommit` |
 | Workspaces | Namespace `coder-ws`, each workspace in an EC2 Nitro sandbox (`runtimeClassName: isolated-sandbox`, enforced) on the `nitro-sandbox` node pool (m7a/m6a, capped at `WorkspaceMaxVcpus`); home volumes on the default `coder-ws-gp3` StorageClass (encrypted EBS) |
 | Provisioners | With a license, `ProvisionerReplicas` external provisioners (`coder-provisioner` chart) build workspaces; coderd runs none |
-| Egress | Workspaces reach the internet but not the VPC, Service range or instance metadata. Workspaces labelled `coder.com/egress=allowlist` reach only Anthropic, GitHub and the Coder URL |
+| Egress | Workspaces reach the internet but not the VPC, Service range or instance metadata. The `coder.com/egress=allowlist` label (Anthropic, GitHub and the Coder URL only) is not enforced inside Nitro sandboxes yet ([Phase 2 results](./spikes/phase2/RESULTS.md)) |
 | Workspace AWS access | `WorkspaceAwsAccess`: `none`, `bedrock` (Bedrock models plus read-only AWS) or `workshop` (adds lab services and `aidlc-<EnvironmentName>-lab-*` roles under a permissions boundary) |
 | Workshop role | `aidlc-workshop-<EnvironmentName>` for attendees' console and `kubectl` (read-only, no secrets), assumable by `WorkshopRoleTrustedPrincipalArns` |
 

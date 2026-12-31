@@ -650,6 +650,9 @@ EOF
 #                       (Auto Mode DNS-based ApplicationNetworkPolicy).
 # Policies are additive, which is why coder-ws-egress excludes allowlisted
 # pods. Auto Mode runs CoreDNS at the Service CIDR's .10 address.
+# Inside Nitro sandboxes, policies currently restrict only cluster and VPC
+# destinations, not the internet (spikes/phase2/RESULTS.md), so the
+# allowlist doesn't hold there yet.
 apply_workspace_network_policies() {
   local dns_ip domains
   dns_ip="$(cidr_host "$SERVICE_CIDR" 10)"

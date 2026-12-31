@@ -1,6 +1,6 @@
 # Phase 1 test results
 
-Account `227462955655`, Region `us-east-2`, 2026-12-31. Stack `aidlc-p1` from [`infrastructure/aidlc-platform.yaml`](../../infrastructure/aidlc-platform.yaml) (`EnvironmentName=p1`, `EnvironmentIndex=41`, Premium license, `ControlPlaneReplicas=2`). The deployment image is a private build of the CE Dockerfile ([`deploy-image.yaml`](deploy-image.yaml)), because `public.ecr.aws/v1u7c9b4/coder-codebuild` has no 2.40.x tags yet. [`verify.sh`](verify.sh) checks an environment through CloudFront.
+Account `227462955655`, Region `us-east-2`, 2026-12-31. Stack `aidlc-p1` from [`infrastructure/aidlc-platform.yaml`](../../infrastructure/aidlc-platform.yaml) (`EnvironmentName=p1`, `EnvironmentIndex=41`, Premium license, `ControlPlaneReplicas=2`). The deployment image was a private build of the CE Dockerfile, because `public.ecr.aws/v1u7c9b4/coder-codebuild` had no 2.40.x tags yet (its stack was removed once the public 2.40.4 image passed in Phase 2). [`verify.sh`](verify.sh) checks an environment through CloudFront.
 
 | Test | Commit | Result | Evidence |
 | --- | --- | --- | --- |
