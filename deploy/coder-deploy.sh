@@ -11,11 +11,12 @@
 #                              bootstrap the database role, install or
 #                              upgrade Coder with Helm, create the first
 #                              admin, apply the license, install the external
-#                              provisioners, check workspace egress, wait
-#                              for the workspace image build, push the
-#                              workspace templates and the Everyone quota
-#                              (Premium), point CloudFront at the internal
-#                              NLB through a VPC origin, and answer
+#                              provisioners, check workspace egress, point
+#                              CloudFront at the internal NLB through a VPC
+#                              origin, wait for the workspace image build,
+#                              push the workspace templates and the
+#                              Everyone quota (Premium; prebuilds start
+#                              once the access URL works), and answer
 #                              CloudFormation.
 #   coder-deploy.sh teardown   Remove what Kubernetes created outside
 #                              CloudFormation (load balancer, volumes), the
@@ -1461,11 +1462,11 @@ deploy() {
   apply_license
   install_provisioners
   check_workspace_egress
-  wait_image_build
-  sync_templates
   stop_port_forward
   connect_cloudfront
   check_health
+  wait_image_build
+  sync_templates
   publish_parameters
 }
 

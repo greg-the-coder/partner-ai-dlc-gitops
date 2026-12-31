@@ -63,11 +63,12 @@ locals {
   image = { for name in ["claude-code", "kiro-cli", "challenge"] :
     name => "${var.image_repository_prefix}/coder-workspace-${name}:${var.repository_commit}"
   }
+  # Descriptions: at most 127 characters (coderd_template).
   templates = {
     "awshp-k8s-base-claudecode" = {
       directory      = "awshp-k8s-with-claude-code"
       display_name   = "Claude Code"
-      description    = "Claude Code through the Coder AI Gateway (Amazon Bedrock), with code-server, the Kiro IDE link and the AWS MCP Server, in an EC2 Nitro sandbox."
+      description    = "Claude Code via the Coder AI Gateway (Claude on Amazon Bedrock), with code-server, Kiro and the AWS MCP Server."
       icon           = "/icon/claude.svg"
       image          = local.image["claude-code"]
       agents_allowed = false
@@ -75,7 +76,7 @@ locals {
     "awshp-k8s-base-codex" = {
       directory    = "awshp-k8s-with-codex"
       display_name = "OpenAI Codex"
-      description  = "OpenAI Codex CLI through the Coder AI Gateway (OpenAI models on Amazon Bedrock), with code-server and the AWS MCP Server, in an EC2 Nitro sandbox."
+      description  = "OpenAI Codex CLI via the Coder AI Gateway (OpenAI models on Amazon Bedrock), with code-server and the AWS MCP Server."
       icon         = "/icon/openai.svg"
       # The Claude Code image also has Node.js and uv for Codex.
       image          = local.image["claude-code"]
@@ -92,7 +93,7 @@ locals {
     "awshp-k8s-challenge-agent" = {
       directory      = "awshp-k8s-challenge-agent"
       display_name   = "AI Agent Development"
-      description    = "Build AI agents for AWS (Strands, LangGraph, LangChain, LlamaIndex, Bedrock AgentCore) in Jupyter and code-server, in an EC2 Nitro sandbox. Coder Agents can use it."
+      description    = "Build AI agents for AWS (Strands, LangGraph, LlamaIndex, Bedrock AgentCore) in Jupyter and code-server. For Coder Agents."
       icon           = "/icon/jupyter.svg"
       image          = local.image["challenge"]
       agents_allowed = true
