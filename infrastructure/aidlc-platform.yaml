@@ -115,6 +115,8 @@ Parameters:
       Community Edition features.
     Default: ''
     NoEcho: true
+    AllowedPattern: '^$|^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+    ConstraintDescription: Empty, or a Coder license JWT.
 
   ControlPlaneReplicas:
     Type: Number
@@ -1798,7 +1800,9 @@ Resources:
       CoderVersion: !Ref CoderVersion
       RepositoryCommit: !Ref RepositoryCommit
       CoderReplicas: !If [HasLicense, !Ref ControlPlaneReplicas, '1']
-      LicenseSecret: !If [HasLicense, !Ref LicenseSecret, none]
+      # The license JWT's signature: changes with the license (so a new
+      # license is applied) without passing the license itself.
+      LicenseSignature: !If [HasLicense, !Select [2, !Split ['.', !Ref CoderLicense]], none]
       KubernetesVersion: !Ref KubernetesVersion
 
   DeployWaitHandle:
