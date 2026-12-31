@@ -268,7 +268,7 @@ One CloudFormation stack per environment, [`infrastructure/aidlc-platform.yaml`]
 | Provisioners | With a license, `ProvisionerReplicas` external provisioners (`coder-provisioner` chart) build workspaces; coderd runs none |
 | Templates | With a license, the job pushes the four [workspace templates](#workspace-templates) as the `aidlc-gitops` service account, a new active version per `RepositoryCommit`; every user can use them |
 | Prebuilds | `PrebuildsPerTemplate` (default 1) per template; `PrebuildSchedule` `business-hours` (07:00–19:00 Monday–Friday in `PrebuildTimezone`, none otherwise) or `always` |
-| Quota | `WorkspaceQuotaPerUser` (default 16) vCPUs of workspaces per user, through the Everyone group |
+| Quota | `WorkspaceQuotaPerUser` (default 16) vCPUs of workspaces per user, through the Everyone group; prebuilt workspaces get an extra allowance on the `coderprebuiltworkspaces` group (16 vCPUs per template per prebuild) |
 | Egress | Workspaces reach the internet but not the VPC, Service range or instance metadata. The `coder.com/egress=allowlist` label (Anthropic, GitHub and the Coder URL only) is not enforced inside Nitro sandboxes yet ([Phase 2 results](./spikes/phase2/RESULTS.md)) |
 | Workspace AWS access | `WorkspaceAwsAccess`: `none`, `bedrock` (Bedrock models plus read-only AWS) or `workshop` (adds lab services and `aidlc-<EnvironmentName>-lab-*` roles under a permissions boundary) |
 | Workshop role | `aidlc-workshop-<EnvironmentName>` for attendees' console and `kubectl` (read-only, no secrets), assumable by `WorkshopRoleTrustedPrincipalArns` |

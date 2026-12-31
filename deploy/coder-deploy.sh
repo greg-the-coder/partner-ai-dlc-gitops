@@ -75,6 +75,8 @@ GITOPS_USER="aidlc-gitops"
 GITOPS_TOKEN_SECRET="coder-gitops-token"
 GITOPS_TOKEN=""
 TEMPLATES_STATE_KEY="coder/templates.tfstate"
+TEMPLATE_COUNT=4
+PREBUILDS_GROUP="coderprebuiltworkspaces"
 SSM_PREFIX="/aidlc/${ENVIRONMENT_NAME:-}"
 CLOUDFRONT_PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
 # CloudFront reaches the internal NLB through this VPC origin. The
@@ -1381,6 +1383,32 @@ apply_workspace_quota() {
   CODER_SESSION_TOKEN=""
 }
 
+# Prebuilt workspaces are owned by the prebuilds system user and spend its
+# quota: the Everyone allowance plus that of PREBUILDS_GROUP, which coderd
+# creates (allowance 0) once a template has prebuilds. Its allowance covers
+# PREBUILDS_PER_TEMPLATE workspaces of up to 8 vCPUs per template, twice
+# over for the replacements a new template version starts.
+apply_prebuild_quota() {
+  local org groups id="" quota i
+  [ "$PREBUILDS_PER_TEMPLATE" -gt 0 ] || return 0
+  CODER_SESSION_TOKEN="$GITOPS_TOKEN"
+  org="$(coder_api GET /api/v2/organizations | jq -r '[.[] | select(.is_default)][0].id // empty')"
+  quota=$((PREBUILDS_PER_TEMPLATE * TEMPLATE_COUNT * 8 * 2))
+  for ((i = 1; i <= 12; i++)); do
+    groups="$(coder_api GET "/api/v2/organizations/${org}/groups")"
+    id="$(jq -r --arg n "$PREBUILDS_GROUP" '[.[] | select(.name == $n)][0].id // empty' <<< "$groups")"
+    [ -n "$id" ] && break
+    sleep 10
+  done
+  if [ -z "$id" ]; then
+    warn "no ${PREBUILDS_GROUP} group yet; prebuilt workspaces have only the Everyone quota."
+  else
+    log "Setting the ${PREBUILDS_GROUP} group's workspace quota to ${quota}"
+    coder_api PATCH "/api/v2/groups/${id}" "$(jq -cn --argjson q "$quota" '{quota_allowance: $q}')" > /dev/null
+  fi
+  CODER_SESSION_TOKEN=""
+}
+
 templates_terraform() {
   local subdomain=false
   [ -n "${CUSTOM_DOMAIN:-}" ] && subdomain=true
@@ -1424,6 +1452,7 @@ sync_templates() {
     -backend-config="encrypt=true"
   # A template version can fail on a transient provisioner error; retry once.
   retry 2 30 templates_terraform apply -input=false -no-color -auto-approve
+  apply_prebuild_quota
   GITOPS_TOKEN=""
 }
 
