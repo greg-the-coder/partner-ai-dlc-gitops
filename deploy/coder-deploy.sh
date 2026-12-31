@@ -473,7 +473,7 @@ restrict_load_balancer() {
 }
 
 install_coder() {
-  local values="${WORKDIR}/coder-values.yaml"
+  local values="${WORKDIR}/coder-values.yaml" installed
 
   cp "${SCRIPT_DIR}/coder-values.yaml" "$values"
   sed -i \
@@ -485,6 +485,7 @@ install_coder() {
     "$values"
 
   helm repo add coder-v2 https://helm.coder.com/v2 --force-update > /dev/null
+  installed="$(installed_coder_version)"
   prepare_upgrade
   log "Installing Coder ${CODER_VERSION} with Helm (${CODER_REPLICAS} replicas)"
   helm upgrade --install "$RELEASE" coder-v2/coder --namespace "$NAMESPACE" \
@@ -493,8 +494,11 @@ install_coder() {
   # Lock the NLB down to CloudFront before it is provisioned.
   restrict_load_balancer
 
-  # Restart so a re-run picks up a recreated coder-db-url secret.
-  kubectl -n "$NAMESPACE" rollout restart "deployment/${RELEASE}" > /dev/null
+  # Same version: Helm doesn't replace the pods, so restart them to pick up a
+  # recreated coder-db-url secret.
+  if [ "$installed" = "$CODER_VERSION" ]; then
+    kubectl -n "$NAMESPACE" rollout restart "deployment/${RELEASE}" > /dev/null
+  fi
   kubectl -n "$NAMESPACE" rollout status "deployment/${RELEASE}" --timeout=20m
 }
 

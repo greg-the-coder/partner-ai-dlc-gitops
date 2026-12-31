@@ -462,15 +462,14 @@ Resources:
                 Effect: Allow
                 Action: eks:DescribeCluster
                 Resource: !GetAtt Cluster.Arn
-              - Sid: LoadBalancerRead
-                Effect: Allow
-                Action: elasticloadbalancing:DescribeLoadBalancers
-                Resource: '*'
-              - Sid: CloudFrontPrefixList
+              # Read-only. CloudFront's CreateVpcOrigin also checks the
+              # caller's EC2 and ELB read access to the load balancer's VPC.
+              - Sid: NetworkRead
                 Effect: Allow
                 Action:
-                  - ec2:DescribeManagedPrefixLists
+                  - ec2:Describe*
                   - ec2:GetManagedPrefixListEntries
+                  - elasticloadbalancing:Describe*
                 Resource: '*'
               - Sid: Secrets
                 Effect: Allow
