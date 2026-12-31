@@ -8,6 +8,8 @@
 #   AIDLC_CLUSTER_NAME  EKS cluster name (load balancer tags)
 #   AIDLC_LB_SUBNETS    the stack's two private subnet IDs
 #   AIDLC_VPC_CIDR      the environment's VPC CIDR
+#   AIDLC_PROVISIONER_DAEMONS  0 with a license (external provisioners,
+#                       deploy/provisioner-values.yaml), otherwise 3
 
 coder:
   env:
@@ -33,7 +35,7 @@ coder:
     - name: CODER_DERP_SERVER_ENABLE
       value: "true"
     - name: CODER_PROVISIONER_DAEMONS
-      value: "3"
+      value: "AIDLC_PROVISIONER_DAEMONS"
     # Requests reach coderd through CloudFront, the VPC origin and the NLB.
     # coderd trusts X-Forwarded-For only from VPC addresses and uses the
     # rightmost address outside the VPC, so a client can't spoof it.
@@ -69,6 +71,18 @@ coder:
   podAnnotations:
     karpenter.sh/do-not-disrupt: "true"
 
+  # Rolling updates add a replica before removing one, and a stopping
+  # replica keeps serving for 20 s while the NLB deregisters it.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  lifecycle:
+    preStop:
+      sleep:
+        seconds: 20
+
   # Fixed size (requests = limits). Coder Agents runs chat loops in coderd.
   resources:
     limits:
@@ -95,8 +109,10 @@ coder:
       service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: "Name=AIDLC_CLUSTER_NAME-coder,aidlc:cluster=AIDLC_CLUSTER_NAME"
 
   serviceAccount:
-    # No workspace permissions in the coder namespace; coderd manages
-    # workspaces in coder-ws through a namespaced Role the chart creates.
+    # No workspace permissions in the coder namespace. Without a license,
+    # coderd's built-in provisioners manage workspaces in coder-ws through a
+    # namespaced Role the chart creates; with one, coder-deploy.sh drops it
+    # and the external provisioners get that Role instead.
     workspacePerms: false
     enableDeployments: false
     workspaceNamespaces:

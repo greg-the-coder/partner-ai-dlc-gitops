@@ -1,0 +1,56 @@
+# Helm values for the external Coder provisioners (Premium) in the AI-DLC
+# demo platform, installed by deploy/coder-deploy.sh with the coder-provisioner
+# chart at the stack's CoderVersion. coder-deploy.sh sets coder.replicaCount
+# (ProvisionerReplicas) and creates the coder-provisioner-key secret from an
+# untagged provisioner key in the default organization.
+# Chart defaults: https://github.com/coder/coder/blob/main/helm/provisioner/values.yaml
+
+coder:
+  env:
+    # coderd's in-cluster Service; provisioners never go through CloudFront.
+    - name: CODER_URL
+      value: "http://coder.coder.svc.cluster.local"
+
+  # Workspaces are built in coder-ws only, through a namespaced Role there.
+  serviceAccount:
+    name: coder-provisioner
+    workspacePerms: false
+    enableDeployments: false
+    workspaceNamespaces:
+      - name: coder-ws
+        workspacePerms: true
+        enableDeployments: true
+
+  nodeSelector:
+    karpenter.sh/nodepool: coder-control-plane
+  tolerations:
+    - key: coder.com/node-pool
+      operator: Equal
+      value: coder-control-plane
+      effect: NoSchedule
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: coder-provisioner
+          app.kubernetes.io/instance: coder-provisioner
+  # A provisioner may be running a Terraform apply; Auto Mode doesn't move it
+  # for consolidation or drift.
+  podAnnotations:
+    karpenter.sh/do-not-disrupt: "true"
+
+  # Each replica runs one Terraform job at a time.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 2048Mi
+
+provisionerDaemon:
+  keySecretName: coder-provisioner-key
+  keySecretKey: key
+  pskSecretName: ""

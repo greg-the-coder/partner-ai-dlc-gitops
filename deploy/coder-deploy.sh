@@ -6,10 +6,12 @@
 # checks out this repository at the stack's RepositoryCommit and supplies the
 # environment below. Both actions are idempotent and safe to re-run.
 #
-#   coder-deploy.sh deploy     Prepare the namespaces and the control-plane
-#                              node pool, bootstrap the database role,
-#                              install or upgrade Coder with Helm, create the
-#                              first admin, apply the license, point
+#   coder-deploy.sh deploy     Prepare the namespaces, node pools, workspace
+#                              StorageClass, admission and network policies,
+#                              bootstrap the database role, install or
+#                              upgrade Coder with Helm, create the first
+#                              admin, apply the license, install the external
+#                              provisioners, check workspace egress, point
 #                              CloudFront at the internal NLB through a VPC
 #                              origin, wait for the workspace image build,
 #                              and answer CloudFormation.
@@ -25,7 +27,8 @@
 #   DB_HOST, DB_PORT, DB_NAME, DB_MASTER_USERNAME*, DB_MASTER_PASSWORD*,
 #   CODER_ADMIN_EMAIL, CODER_ADMIN_USERNAME, CODER_ADMIN_PASSWORD*,
 #   CODER_LICENSE* (optional), CLOUDFRONT_DISTRIBUTION_ID, CLOUDFRONT_DOMAIN,
-#   TF_STATE_BUCKET, REPOSITORY_COMMIT
+#   TF_STATE_BUCKET, REPOSITORY_COMMIT, KMS_KEY_ARN, SERVICE_CIDR,
+#   WORKSPACE_MAX_VCPUS, PROVISIONER_REPLICAS
 #   (* injected from Secrets Manager)
 # Set by the trigger function per request:
 #   IMAGE_BUILD_ID, and WAIT_HANDLE_URL (stack create) or CFN_RESPONSE_URL,
@@ -45,8 +48,21 @@ NAMESPACE="coder"
 WORKSPACE_NAMESPACE="coder-ws"
 WORKSPACE_SERVICE_ACCOUNT="coder-ws"
 CONTROL_PLANE_NODE_POOL="coder-control-plane"
+WORKSPACE_NODE_POOL="nitro-sandbox"
+WORKSPACE_RUNTIME_CLASS="isolated-sandbox"
+WORKSPACE_STORAGE_CLASS="coder-ws-gp3"
 NODE_POOL_TAINT_KEY="coder.com/node-pool"
+# Workspaces with this label get only the allowlisted domains
+# (coder-ws-allowlist) instead of the open internet (coder-ws-egress).
+EGRESS_LABEL_KEY="coder.com/egress"
+EGRESS_ALLOWLIST_DOMAINS=(api.anthropic.com claude.ai downloads.claude.ai github.com "*.github.com")
+POD_IDENTITY_IP="169.254.170.23"
+EGRESS_CHECK_POD="coder-egress-check"
 RELEASE="coder"
+PROVISIONER_RELEASE="coder-provisioner"
+PROVISIONER_KEY_NAME="workspaces"
+PROVISIONER_KEY_SECRET="coder-provisioner-key"
+PROVISIONER_KEY_CHANGED=0
 DB_IAM_USER="coder_iam"
 SSM_PREFIX="/aidlc/${ENVIRONMENT_NAME:-}"
 CLOUDFRONT_PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
@@ -153,6 +169,21 @@ update_kubeconfig() {
   aws eks update-kubeconfig --name "$CLUSTER" --region "$REGION" > /dev/null
 }
 
+# cidr_host <IPv4 CIDR> <n>: the nth address of the CIDR's network.
+cidr_host() {
+  local addr="${1%/*}" bits="${1#*/}" a b c d ip
+  IFS=. read -r a b c d <<< "$addr"
+  ip=$(( ((a << 24) | (b << 16) | (c << 8) | d) & (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+  ip=$(( ip + $2 ))
+  echo "$(( (ip >> 24) & 255 )).$(( (ip >> 16) & 255 )).$(( (ip >> 8) & 255 )).$(( ip & 255 ))"
+}
+
+# Premium deployments (a license in the stack) run external provisioners;
+# without a license coderd keeps its built-in ones.
+has_license() {
+  [ -n "${CODER_LICENSE:-}" ]
+}
+
 # Starts a port-forward to Coder and waits until Coder answers on it. A node
 # that Auto Mode has just launched refuses kubelet connections ("tls:
 # internal error") until its serving certificate is issued, so the
@@ -192,13 +223,15 @@ coder_api() {
   local method="$1" path="$2" body="${3:-}" status out="${WORKDIR}/coder-api.json"
   local args=(-s -o "$out" -w '%{http_code}' -X "$method" -H "Coder-Session-Token: ${CODER_SESSION_TOKEN}")
   [ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data-binary "$body")
+  rm -f "$out"
   status="$(curl "${args[@]}" "${CODER_API}${path}")"
   if [ "${status:0:1}" != "2" ]; then
     echo "ERROR: ${method} ${path} returned HTTP ${status}:" >&2
-    cat "$out" >&2
+    [ -f "$out" ] && cat "$out" >&2
     return 1
   fi
-  cat "$out"
+  [ -f "$out" ] && cat "$out"
+  rm -f "$out"
 }
 
 # Signs in as the first admin. Returns 1 (with a warning) if the password
@@ -262,12 +295,19 @@ automountServiceAccountToken: false
 EOF
 }
 
-# Auto Mode node pool for coderd and the deployment's own Jobs, on the
-# built-in "default" NodeClass (private subnets). Tainted, so only pods that
-# tolerate it run there. Non-burstable AMD instances; xlarge fits one coderd
-# replica (2 vCPU, 4 GiB) plus the Coder provisioners and relay daemon later.
+# Auto Mode node pools on the built-in "default" NodeClass (private
+# subnets), both tainted so only pods that tolerate them run there:
+#   coder-control-plane  coderd, the provisioners and the deployment's Jobs.
+#                        xlarge fits one coderd replica (2 vCPU, 4 GiB) plus
+#                        provisioners and the relay daemon later.
+#   nitro-sandbox        Workspaces, each in an EC2 Nitro sandbox VM
+#                        (runtimeClassName isolated-sandbox), which needs
+#                        xlarge or larger. WORKSPACE_MAX_VCPUS caps the pool
+#                        (memory at 4 GiB per vCPU). Nodes are replaced after
+#                        14 days; running workspaces get 24 hours to stop.
+# Non-burstable AMD on-demand instances only.
 apply_node_pools() {
-  log "Applying the ${CONTROL_PLANE_NODE_POOL} node pool"
+  log "Applying the ${CONTROL_PLANE_NODE_POOL} and ${WORKSPACE_NODE_POOL} node pools (${WORKSPACE_MAX_VCPUS} workspace vCPUs)"
   kubectl apply -f - << EOF
 apiVersion: karpenter.sh/v1
 kind: NodePool
@@ -301,7 +341,394 @@ spec:
   disruption:
     consolidationPolicy: WhenEmpty
     consolidateAfter: 5m
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: ${WORKSPACE_NODE_POOL}
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: default
+      taints:
+        - key: ${NODE_POOL_TAINT_KEY}
+          value: ${WORKSPACE_NODE_POOL}
+          effect: NoSchedule
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["m7a.xlarge", "m6a.xlarge", "m7a.2xlarge", "m6a.2xlarge", "m7a.4xlarge", "m6a.4xlarge"]
+      expireAfter: 336h
+      terminationGracePeriod: 24h
+  limits:
+    cpu: "${WORKSPACE_MAX_VCPUS}"
+    memory: $((WORKSPACE_MAX_VCPUS * 4))Gi
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 10m
 EOF
+}
+
+# Default StorageClass for workspace home volumes: gp3 EBS encrypted with the
+# stack's KMS key (its key policy grants Auto Mode's EBS driver). Volumes are
+# created in the zone of the workspace's first node and can be expanded.
+apply_storage_class() {
+  log "Applying the ${WORKSPACE_STORAGE_CLASS} StorageClass"
+  kubectl apply -f - << EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ${WORKSPACE_STORAGE_CLASS}
+  labels:
+    app.kubernetes.io/part-of: coder
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.eks.amazonaws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+parameters:
+  type: gp3
+  encrypted: "true"
+  kmsKeyId: ${KMS_KEY_ARN}
+EOF
+}
+
+# Admission policies for WORKSPACE_NAMESPACE (needs Kubernetes 1.36+):
+#   coder-ws-service-account  Pods that ask for the "default" service account
+#                             (or leave it blank) run as
+#                             WORKSPACE_SERVICE_ACCOUNT, with no API token.
+#   coder-ws-node-pool        Pods that don't select a node pool themselves
+#                             (karpenter.sh/nodepool) run on WORKSPACE_NODE_POOL.
+#   coder-ws-do-not-disrupt   Auto Mode doesn't evict running workspaces to
+#                             consolidate or replace drifted nodes; node
+#                             expiry still drains them after 24 hours.
+#   coder-ws-workspace-pods   Rejects pods that don't run in a Nitro sandbox
+#                             or use hostNetwork (which bypasses the network
+#                             policies). Templates set runtimeClassName
+#                             themselves: the RuntimeClass adds a
+#                             nodeSelector and pod overhead, which Terraform
+#                             must see in its own config to avoid drift.
+# The built-in ServiceAccount and RuntimeClass admission plugins run before
+# admission policies: by the time these run, a blank service account reads
+# "default" and its token may be mounted as a kube-api-access-* volume, which
+# the first policy removes. EKS Pod Identity's webhook runs after them, so it
+# sees the final service account.
+apply_workspace_policies() {
+  log "Applying the ${WORKSPACE_NAMESPACE} admission policies"
+  kubectl apply -f - << EOF
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: coder-ws-service-account
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: default-service-account
+      expression: >-
+        !has(object.spec.serviceAccountName) ||
+        object.spec.serviceAccountName in ["", "default"]
+  variables:
+    # JSON Pointer paths of the token volume and its mounts, highest index
+    # first so they can be removed in order.
+    - name: removeVolumes
+      expression: >-
+        !has(object.spec.volumes) ? [] :
+        lists.range(size(object.spec.volumes))
+          .map(k, size(object.spec.volumes) - 1 - k)
+          .filter(i, object.spec.volumes[i].name.startsWith("kube-api-access-"))
+          .map(i, "/spec/volumes/" + string(i))
+    - name: removeMounts
+      expression: >-
+        object.spec.containers.transformList(c, container, has(container.volumeMounts),
+          lists.range(size(container.volumeMounts))
+            .map(k, size(container.volumeMounts) - 1 - k)
+            .filter(m, container.volumeMounts[m].name.startsWith("kube-api-access-"))
+            .map(m, "/spec/containers/" + string(c) + "/volumeMounts/" + string(m))
+        ).flatten()
+    - name: removeInitMounts
+      expression: >-
+        !has(object.spec.initContainers) ? [] :
+        object.spec.initContainers.transformList(c, container, has(container.volumeMounts),
+          lists.range(size(container.volumeMounts))
+            .map(k, size(container.volumeMounts) - 1 - k)
+            .filter(m, container.volumeMounts[m].name.startsWith("kube-api-access-"))
+            .map(m, "/spec/initContainers/" + string(c) + "/volumeMounts/" + string(m))
+        ).flatten()
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >-
+          [
+            JSONPatch{op: "add", path: "/spec/serviceAccountName", value: "${WORKSPACE_SERVICE_ACCOUNT}"},
+            JSONPatch{op: "add", path: "/spec/serviceAccount", value: "${WORKSPACE_SERVICE_ACCOUNT}"},
+            JSONPatch{op: "add", path: "/spec/automountServiceAccountToken", value: false}
+          ] +
+          (variables.removeVolumes + variables.removeMounts + variables.removeInitMounts)
+            .map(path, JSONPatch{op: "remove", path: path})
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: coder-ws-service-account
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  policyName: coder-ws-service-account
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ${WORKSPACE_NAMESPACE}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: coder-ws-node-pool
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: no-node-pool-selected
+      expression: >-
+        !has(object.spec.nodeSelector) ||
+        !("karpenter.sh/nodepool" in object.spec.nodeSelector)
+  variables:
+    - name: toleration
+      expression: >-
+        {"key": "${NODE_POOL_TAINT_KEY}", "operator": "Equal",
+         "value": "${WORKSPACE_NODE_POOL}", "effect": "NoSchedule"}
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        # nodeSelector and tolerations are atomic, so they are patched with
+        # JSON Patch rather than an apply configuration.
+        expression: >-
+          (!has(object.spec.nodeSelector)
+            ? [JSONPatch{op: "add", path: "/spec/nodeSelector",
+                value: {"karpenter.sh/nodepool": "${WORKSPACE_NODE_POOL}"}}]
+            : [JSONPatch{op: "add",
+                path: "/spec/nodeSelector/" + jsonpatch.escapeKey("karpenter.sh/nodepool"),
+                value: "${WORKSPACE_NODE_POOL}"}]) +
+          (!has(object.spec.tolerations)
+            ? [JSONPatch{op: "add", path: "/spec/tolerations", value: [variables.toleration]}]
+            : object.spec.tolerations.exists(t, has(t.key) && t.key == "${NODE_POOL_TAINT_KEY}")
+              ? []
+              : [JSONPatch{op: "add", path: "/spec/tolerations/-", value: variables.toleration}])
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: coder-ws-node-pool
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  policyName: coder-ws-node-pool
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ${WORKSPACE_NAMESPACE}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: coder-ws-do-not-disrupt
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: not-annotated
+      expression: >-
+        !has(object.metadata.annotations) ||
+        !("karpenter.sh/do-not-disrupt" in object.metadata.annotations)
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{metadata: Object.metadata{annotations: {"karpenter.sh/do-not-disrupt": "true"}}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: coder-ws-do-not-disrupt
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  policyName: coder-ws-do-not-disrupt
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ${WORKSPACE_NAMESPACE}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: coder-ws-workspace-pods
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        has(object.spec.runtimeClassName) &&
+        object.spec.runtimeClassName == "${WORKSPACE_RUNTIME_CLASS}"
+      message: >-
+        Pods in ${WORKSPACE_NAMESPACE} must run in an EC2 Nitro sandbox: set
+        runtimeClassName to ${WORKSPACE_RUNTIME_CLASS}.
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+      message: >-
+        Pods in ${WORKSPACE_NAMESPACE} can't use hostNetwork: it bypasses the
+        workspace network policies.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: coder-ws-workspace-pods
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  policyName: coder-ws-workspace-pods
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ${WORKSPACE_NAMESPACE}
+EOF
+}
+
+# Workspace egress. EKS Auto Mode enforces network policies once the
+# amazon-vpc-cni ConfigMap enables them; the built-in NodeClass stays
+# DefaultAllow, so only pods a policy selects are restricted.
+#   coder-ws-egress     Every workspace except those labelled
+#                       coder.com/egress=allowlist: the internet (the access
+#                       URL, AWS APIs, everything through the NAT gateways),
+#                       DNS and EKS Pod Identity, but not the VPC (coderd,
+#                       the NLB, Aurora, nodes, other workspaces), the
+#                       Service range or other link-local addresses
+#                       (instance metadata).
+#   coder-ws-allowlist  Workspaces labelled coder.com/egress=allowlist
+#                       (unattended agents): only EGRESS_ALLOWLIST_DOMAINS
+#                       and the access URL on 443, DNS and Pod Identity
+#                       (Auto Mode DNS-based ApplicationNetworkPolicy).
+# Policies are additive, which is why coder-ws-egress excludes allowlisted
+# pods. Auto Mode runs CoreDNS at the Service CIDR's .10 address.
+apply_workspace_network_policies() {
+  local dns_ip domains
+  dns_ip="$(cidr_host "$SERVICE_CIDR" 10)"
+  domains="$(printf '%s\n' "${EGRESS_ALLOWLIST_DOMAINS[@]}" "$CLOUDFRONT_DOMAIN" | jq -R . | jq -cs .)"
+  log "Applying the ${WORKSPACE_NAMESPACE} network policies (DNS ${dns_ip}, allowlist ${domains})"
+  kubectl apply -f - << EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: amazon-vpc-cni
+  namespace: kube-system
+data:
+  enable-network-policy-controller: "true"
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coder-ws-egress
+  namespace: ${WORKSPACE_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: ${EGRESS_LABEL_KEY}, operator: NotIn, values: [allowlist] }
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - ${VPC_CIDR}
+              - ${SERVICE_CIDR}
+              - 169.254.0.0/16
+    - to:
+        - ipBlock:
+            cidr: ${dns_ip}/32
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: ${POD_IDENTITY_IP}/32
+      ports:
+        - { protocol: TCP, port: 80 }
+EOF
+  # The ApplicationNetworkPolicy CRD appears once the network policy
+  # controller is enabled.
+  cat > "${WORKDIR}/allowlist.yaml" << EOF
+apiVersion: networking.k8s.aws/v1alpha1
+kind: ApplicationNetworkPolicy
+metadata:
+  name: coder-ws-allowlist
+  namespace: ${WORKSPACE_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  podSelector:
+    matchLabels:
+      ${EGRESS_LABEL_KEY}: allowlist
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - domainNames: ${domains}
+      ports:
+        - { protocol: TCP, port: 443 }
+    - to:
+        - ipBlock:
+            cidr: ${dns_ip}/32
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: ${POD_IDENTITY_IP}/32
+      ports:
+        - { protocol: TCP, port: 80 }
+EOF
+  retry 12 10 kubectl apply -f "${WORKDIR}/allowlist.yaml"
 }
 
 # Create the passwordless coder_iam database role for coderd and make it the
@@ -479,8 +906,16 @@ restrict_load_balancer() {
 }
 
 install_coder() {
-  local values="${WORKDIR}/coder-values.yaml" installed
+  local values="${WORKDIR}/coder-values.yaml" installed daemons=3 extra=()
 
+  # With a license, workspaces are built by the external provisioners
+  # (install_provisioners), so coderd runs none and needs no permissions in
+  # WORKSPACE_NAMESPACE.
+  if has_license; then
+    daemons=0
+    printf 'coder:\n  serviceAccount:\n    workspaceNamespaces: []\n' > "${WORKDIR}/coder-external-provisioners.yaml"
+    extra=(--values "${WORKDIR}/coder-external-provisioners.yaml")
+  fi
   cp "${SCRIPT_DIR}/coder-values.yaml" "$values"
   sed -i \
     -e "s|AIDLC_ACCESS_URL|https://${CLOUDFRONT_DOMAIN}|g" \
@@ -488,14 +923,16 @@ install_coder() {
     -e "s|AIDLC_CLUSTER_NAME|${CLUSTER}|g" \
     -e "s|AIDLC_LB_SUBNETS|${PRIVATE_SUBNET_1},${PRIVATE_SUBNET_2}|g" \
     -e "s|AIDLC_VPC_CIDR|${VPC_CIDR}|g" \
+    -e "s|AIDLC_PROVISIONER_DAEMONS|${daemons}|g" \
     "$values"
 
   helm repo add coder-v2 https://helm.coder.com/v2 --force-update > /dev/null
   installed="$(installed_coder_version)"
   prepare_upgrade
-  log "Installing Coder ${CODER_VERSION} with Helm (${CODER_REPLICAS} replicas)"
+  log "Installing Coder ${CODER_VERSION} with Helm (${CODER_REPLICAS} replicas, ${daemons} built-in provisioners)"
   helm upgrade --install "$RELEASE" coder-v2/coder --namespace "$NAMESPACE" \
-    --version "$CODER_VERSION" --values "$values" --set "coder.replicaCount=${CODER_REPLICAS}"
+    --version "$CODER_VERSION" --values "$values" "${extra[@]}" \
+    --set "coder.replicaCount=${CODER_REPLICAS}"
 
   # Lock the NLB down to CloudFront before it is provisioned.
   restrict_load_balancer
@@ -557,8 +994,71 @@ apply_license() {
     coder_api POST /api/v2/licenses "$(jq -cn --arg l "$CODER_LICENSE" '{license: $l}')" > /dev/null
   fi
   coder_api GET /api/v2/entitlements |
-    jq -r '"Entitlements: high_availability=\(.features.high_availability.entitlement), errors=\(.errors | length), warnings=\(.warnings | length)"'
+    jq -r '"Entitlements: high_availability=\(.features.high_availability.entitlement), external_provisioner_daemons=\(.features.external_provisioner_daemons.entitlement), errors=\(.errors | length), warnings=\(.warnings | length)"'
   coder_logout
+}
+
+# Make sure the default organization has the PROVISIONER_KEY_NAME key (no
+# tags, so its provisioners take every untagged job) and that the
+# PROVISIONER_KEY_SECRET secret holds it. Coder only shows a key once, so a
+# missing secret means a new key.
+ensure_provisioner_key() {
+  local org keys key_file="${WORKDIR}/provisioner-key"
+  org="$(coder_api GET /api/v2/organizations | jq -r '[.[] | select(.is_default)][0].id // empty')"
+  [ -n "$org" ] || { echo "ERROR: no default Coder organization." >&2; return 1; }
+  keys="$(coder_api GET "/api/v2/organizations/${org}/provisionerkeys")"
+  if jq -e --arg n "$PROVISIONER_KEY_NAME" 'any(.[]; .name == $n)' <<< "$keys" > /dev/null; then
+    if kubectl -n "$NAMESPACE" get secret "$PROVISIONER_KEY_SECRET" > /dev/null 2>&1; then
+      log "Provisioner key ${PROVISIONER_KEY_NAME} exists"
+      return 0
+    fi
+    log "Replacing provisioner key ${PROVISIONER_KEY_NAME} (its secret is missing)"
+    coder_api DELETE "/api/v2/organizations/${org}/provisionerkeys/${PROVISIONER_KEY_NAME}" > /dev/null
+  fi
+  log "Creating provisioner key ${PROVISIONER_KEY_NAME}"
+  (
+    umask 077
+    coder_api POST "/api/v2/organizations/${org}/provisionerkeys" \
+      "$(jq -cn --arg n "$PROVISIONER_KEY_NAME" '{name: $n, tags: {}}')" |
+      jq -je '.key // error("the response has no key")' > "$key_file"
+  )
+  kubectl -n "$NAMESPACE" create secret generic "$PROVISIONER_KEY_SECRET" \
+    --from-file=key="$key_file" --dry-run=client -o yaml | kubectl apply -f - > /dev/null
+  rm -f "$key_file"
+  PROVISIONER_KEY_CHANGED=1
+}
+
+# External provisioners (Premium): the coder-provisioner chart at the Coder
+# version, on the control-plane node pool, building workspaces in
+# WORKSPACE_NAMESPACE through a namespaced Role there. Without a license,
+# coderd's built-in provisioners do this instead.
+install_provisioners() {
+  if ! has_license; then
+    log "No Coder license: coderd's built-in provisioners build workspaces."
+    return 0
+  fi
+  if coder_login; then
+    ensure_provisioner_key
+    coder_logout
+  elif kubectl -n "$NAMESPACE" get secret "$PROVISIONER_KEY_SECRET" > /dev/null 2>&1; then
+    warn "keeping the existing provisioner key."
+  else
+    echo "ERROR: can't create a provisioner key without signing in to Coder." >&2
+    return 1
+  fi
+
+  local existed=0
+  helm status "$PROVISIONER_RELEASE" --namespace "$NAMESPACE" > /dev/null 2>&1 && existed=1
+  log "Installing ${PROVISIONER_REPLICAS} Coder ${CODER_VERSION} provisioners with Helm"
+  helm upgrade --install "$PROVISIONER_RELEASE" coder-v2/coder-provisioner --namespace "$NAMESPACE" \
+    --version "$CODER_VERSION" --values "${SCRIPT_DIR}/provisioner-values.yaml" \
+    --set "coder.replicaCount=${PROVISIONER_REPLICAS}" \
+    --wait --timeout 10m
+  # A new key in an existing release: Helm doesn't replace the pods.
+  if [ "$existed" = 1 ] && [ "$PROVISIONER_KEY_CHANGED" = 1 ]; then
+    kubectl -n "$NAMESPACE" rollout restart "deployment/${PROVISIONER_RELEASE}" > /dev/null
+    kubectl -n "$NAMESPACE" rollout status "deployment/${PROVISIONER_RELEASE}" --timeout=10m
+  fi
 }
 
 load_balancer_hostname() {
@@ -690,6 +1190,107 @@ check_health() {
   return 1
 }
 
+# Regression check for the coder-ws-egress policy: a pod shaped like a
+# workspace (Nitro sandbox on the nitro-sandbox pool) must resolve DNS but
+# not reach coderd, through its Service or its pod IP. The pod may have to
+# wait for a workspace node (about 5 minutes); Auto Mode removes the node
+# again 10 minutes after the pod is gone. A new pod's traffic is allowed
+# until its policy is programmed, so the probe retries for a minute. Only a
+# pod that still reaches coderd fails the deployment; a check that can't
+# run is a warning.
+check_workspace_egress() {
+  local svc="${RELEASE}.${NAMESPACE}.svc.cluster.local" pod_ip phase="" result i
+  pod_ip="$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=coder \
+    -o jsonpath='{.items[0].status.podIP}' 2> /dev/null || true)"
+  log "Checking that ${WORKSPACE_NAMESPACE} pods can't reach coderd"
+  kubectl -n "$WORKSPACE_NAMESPACE" delete pod "$EGRESS_CHECK_POD" --ignore-not-found --wait=true > /dev/null
+  kubectl apply -f - << EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${EGRESS_CHECK_POD}
+  namespace: ${WORKSPACE_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: coder
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 300
+  runtimeClassName: ${WORKSPACE_RUNTIME_CLASS}
+  automountServiceAccountToken: false
+  nodeSelector:
+    karpenter.sh/nodepool: ${WORKSPACE_NODE_POOL}
+  tolerations:
+    - key: ${NODE_POOL_TAINT_KEY}
+      operator: Equal
+      value: ${WORKSPACE_NODE_POOL}
+      effect: NoSchedule
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: probe
+      image: ${BOOTSTRAP_IMAGE}
+      env:
+        - { name: SVC, value: "${svc}" }
+        - { name: POD_IP, value: "${pod_ip}" }
+      resources:
+        requests: { cpu: "1", memory: 1Gi }
+        limits: { cpu: "1", memory: 1Gi }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      command:
+        - /bin/sh
+        - -c
+        - |
+          for i in 1 2 3 4 5 6; do
+            nslookup "\$SVC" > /dev/null 2>&1 && break
+            [ "\$i" = 6 ] && { echo "EGRESS-CHECK: DNS-FAILED"; exit 0; }
+            sleep 5
+          done
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            open=""
+            wget -q -T 5 -O /dev/null "http://\$SVC/healthz" 2> /dev/null && open="\$SVC"
+            if [ -n "\$POD_IP" ] && wget -q -T 5 -O /dev/null "http://\$POD_IP:8080/healthz" 2> /dev/null; then
+              open="\$open \$POD_IP:8080"
+            fi
+            [ -z "\$open" ] && { echo "EGRESS-CHECK: BLOCKED"; exit 0; }
+            sleep 5
+          done
+          echo "EGRESS-CHECK: REACHABLE \$open"
+EOF
+
+  # Up to 15 minutes: node launch, image pull, then the probe.
+  for ((i = 1; i <= 90; i++)); do
+    phase="$(kubectl -n "$WORKSPACE_NAMESPACE" get pod "$EGRESS_CHECK_POD" -o jsonpath='{.status.phase}' 2> /dev/null || true)"
+    case "$phase" in Succeeded | Failed) break ;; esac
+    sleep 10
+  done
+  result="$(kubectl -n "$WORKSPACE_NAMESPACE" logs "$EGRESS_CHECK_POD" 2> /dev/null |
+    grep '^EGRESS-CHECK:' | tail -n 1 || true)"
+  kubectl -n "$WORKSPACE_NAMESPACE" delete pod "$EGRESS_CHECK_POD" --ignore-not-found --wait=false > /dev/null || true
+
+  case "$result" in
+    "EGRESS-CHECK: BLOCKED")
+      log "${WORKSPACE_NAMESPACE} pods can't reach coderd"
+      ;;
+    "EGRESS-CHECK: REACHABLE"*)
+      echo "ERROR: a pod in ${WORKSPACE_NAMESPACE} reached coderd (${result#EGRESS-CHECK: REACHABLE }): the coder-ws-egress network policy isn't enforced." >&2
+      return 1
+      ;;
+    "EGRESS-CHECK: DNS-FAILED")
+      warn "a pod in ${WORKSPACE_NAMESPACE} could not resolve ${svc}: workspaces may have no DNS. Check the coder-ws-egress network policy."
+      ;;
+    *)
+      warn "the ${WORKSPACE_NAMESPACE} egress check did not finish (pod phase: ${phase:-unknown}); the network policy was not verified."
+      ;;
+  esac
+}
+
 # The workspace image build runs in parallel with the cluster; templates
 # need its images, so the deployment fails if it failed.
 wait_image_build() {
@@ -730,15 +1331,21 @@ deploy() {
   require_env REGION CLUSTER STACK_NAME ENVIRONMENT_NAME CODER_VERSION CODER_REPLICAS \
     VPC_CIDR PRIVATE_SUBNET_1 PRIVATE_SUBNET_2 DB_CLUSTER_ID DB_HOST DB_PORT DB_NAME \
     DB_MASTER_USERNAME DB_MASTER_PASSWORD CODER_ADMIN_EMAIL CODER_ADMIN_USERNAME \
-    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN REPOSITORY_COMMIT
+    CODER_ADMIN_PASSWORD CLOUDFRONT_DISTRIBUTION_ID CLOUDFRONT_DOMAIN REPOSITORY_COMMIT \
+    KMS_KEY_ARN SERVICE_CIDR WORKSPACE_MAX_VCPUS PROVISIONER_REPLICAS
 
   update_kubeconfig
   prepare_namespaces
   apply_node_pools
+  apply_storage_class
+  apply_workspace_policies
+  apply_workspace_network_policies
   bootstrap_database
   install_coder
   create_first_admin
   apply_license
+  install_provisioners
+  check_workspace_egress
   stop_port_forward
   connect_cloudfront
   check_health
@@ -754,13 +1361,15 @@ load_balancers_in_vpc() {
 }
 
 remove_kubernetes_resources() {
-  local ns name i
+  local ns name i release
 
   update_kubeconfig
-  if helm status "$RELEASE" --namespace "$NAMESPACE" > /dev/null 2>&1; then
-    log "Uninstalling Coder"
-    helm uninstall "$RELEASE" --namespace "$NAMESPACE" --wait --timeout 10m || warn "helm uninstall failed"
-  fi
+  for release in "$PROVISIONER_RELEASE" "$RELEASE"; do
+    if helm status "$release" --namespace "$NAMESPACE" > /dev/null 2>&1; then
+      log "Uninstalling ${release}"
+      helm uninstall "$release" --namespace "$NAMESPACE" --wait --timeout 10m || warn "helm uninstall ${release} failed"
+    fi
+  done
 
   log "Deleting LoadBalancer services"
   kubectl get services --all-namespaces -o json |

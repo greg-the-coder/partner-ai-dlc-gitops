@@ -29,6 +29,17 @@ Metadata:
           - KubernetesVersion
           - ClusterAdminPrincipalArn
       - Label:
+          default: Workspaces
+        Parameters:
+          - WorkspaceAwsAccess
+          - WorkspaceMaxVcpus
+          - ProvisionerReplicas
+      - Label:
+          default: Workshop account access
+        Parameters:
+          - WorkshopRoleTrustedPrincipalArns
+          - WorkshopRoleExternalId
+      - Label:
           default: Database
         Parameters:
           - DatabaseMaxCapacity
@@ -61,6 +72,16 @@ Metadata:
         default: Kubernetes version
       ClusterAdminPrincipalArn:
         default: Cluster admin IAM principal
+      WorkspaceAwsAccess:
+        default: Workspace AWS access
+      WorkspaceMaxVcpus:
+        default: Workspace vCPU limit
+      ProvisionerReplicas:
+        default: Provisioner replicas
+      WorkshopRoleTrustedPrincipalArns:
+        default: Principals that can assume aidlc-workshop-<env>
+      WorkshopRoleExternalId:
+        default: External ID for aidlc-workshop-<env>
       DatabaseMaxCapacity:
         default: Aurora maximum capacity (ACUs)
       DatabaseHighAvailability:
@@ -157,6 +178,50 @@ Parameters:
     AllowedPattern: '^$|^arn:aws[a-z-]*:iam::[0-9]{12}:(role|user)/.+$'
     ConstraintDescription: Empty, or an IAM role or user ARN.
 
+  WorkspaceAwsAccess:
+    Type: String
+    Description: >-
+      AWS access of workspace pods. none: no AWS permissions. bedrock:
+      Amazon Bedrock plus view-only access to resource metadata. workshop:
+      bedrock plus the lab services (S3, Lambda, DynamoDB, Step Functions,
+      API Gateway, SQS, SNS, EventBridge, CloudWatch, SSM, Secrets Manager,
+      ECR, CloudFormation) and lab roles named aidlc-<env>-lab-*, which must
+      carry the lab permissions boundary. No level can change this
+      environment's own resources.
+    Default: bedrock
+    AllowedValues: [none, bedrock, workshop]
+
+  WorkspaceMaxVcpus:
+    Type: Number
+    Description: >-
+      vCPU limit of the Nitro sandbox node pool, which caps running
+      workspaces and prebuilds (memory limit is 4 GiB per vCPU).
+    Default: 128
+    MinValue: 16
+    MaxValue: 1024
+
+  ProvisionerReplicas:
+    Type: Number
+    Description: >-
+      External provisioner replicas for workspace builds (one build each at
+      a time). coderd runs no built-in provisioners.
+    Default: 2
+    AllowedValues: [1, 2, 3, 4, 6, 8]
+
+  WorkshopRoleTrustedPrincipalArns:
+    Type: CommaDelimitedList
+    Description: >-
+      IAM role or user ARNs that can assume the aidlc-workshop-<env> console
+      role (read-only console, Amazon Bedrock, view access to the cluster).
+      Empty: the role trusts no one.
+    Default: ''
+
+  WorkshopRoleExternalId:
+    Type: String
+    Description: Optional external ID required to assume aidlc-workshop-<env>.
+    Default: ''
+    AllowedPattern: '^[\w+=,.@:/-]{0,1224}$'
+
   DatabaseMaxCapacity:
     Type: Number
     Description: Aurora Serverless v2 maximum capacity in ACUs (minimum is 0.5).
@@ -228,6 +293,10 @@ Conditions:
   HasClusterAdmin: !Not [!Equals [!Ref ClusterAdminPrincipalArn, '']]
   DatabaseHighAvailabilityEnabled: !Equals [!Ref DatabaseHighAvailability, 'true']
   PrivateDeployImage: !Equals [!Ref DeployImagePullCredentials, SERVICE_ROLE]
+  WorkspaceBedrockAccess: !Not [!Equals [!Ref WorkspaceAwsAccess, none]]
+  WorkspaceWorkshopAccess: !Equals [!Ref WorkspaceAwsAccess, workshop]
+  HasWorkshopPrincipals: !Not [!Equals [!Join ['', !Ref WorkshopRoleTrustedPrincipalArns], '']]
+  HasWorkshopExternalId: !Not [!Equals [!Ref WorkshopRoleExternalId, '']]
 
 Resources:
   ################## Encryption and secrets #################
@@ -403,12 +472,12 @@ Resources:
           Value: !Ref EnvironmentName
 
   # Workspace pods (namespace coder-ws, service account coder-ws) through
-  # EKS Pod Identity. No permissions yet.
+  # EKS Pod Identity, with the WorkspaceAwsAccess level.
   WorkspaceRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub 'aidlc-${EnvironmentName}-workspace'
-      Description: !Sub 'aidlc-${EnvironmentName} workspaces'
+      Description: !Sub 'aidlc-${EnvironmentName} workspaces (${WorkspaceAwsAccess})'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -424,6 +493,216 @@ Resources:
                 aws:RequestTag/eks-cluster-name: !Sub 'aidlc-${EnvironmentName}'
                 aws:RequestTag/kubernetes-namespace: coder-ws
                 aws:RequestTag/kubernetes-service-account: coder-ws
+      ManagedPolicyArns: !If
+        - WorkspaceBedrockAccess
+        - - !Sub 'arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess'
+          - !If [WorkspaceWorkshopAccess, !Ref WorkspaceLabPolicy, !Ref AWS::NoValue]
+        - !Ref AWS::NoValue
+      Policies:
+        - !If
+          - WorkspaceBedrockAccess
+          - PolicyName: bedrock
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: Bedrock
+                  Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                    - bedrock:InvokeModelWithResponseStream
+                    - bedrock:CountTokens
+                    - bedrock:Get*
+                    - bedrock:List*
+                    - bedrock-mantle:CreateInference
+                    - bedrock-mantle:Get*
+                    - bedrock-mantle:List*
+                    - aws-marketplace:ViewSubscriptions
+                  Resource: '*'
+          - !Ref AWS::NoValue
+        # Lab roles: only aidlc-<env>-lab-*, and only with the lab policy as
+        # their permissions boundary, so they can't do more than workspaces.
+        - !If
+          - WorkspaceWorkshopAccess
+          - PolicyName: lab-roles
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: LabRolesWithBoundary
+                  Effect: Allow
+                  Action:
+                    - iam:AttachRolePolicy
+                    - iam:CreateRole
+                    - iam:DeleteRolePolicy
+                    - iam:DetachRolePolicy
+                    - iam:PutRolePolicy
+                  Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aidlc-${EnvironmentName}-lab-*'
+                  Condition:
+                    StringEquals:
+                      iam:PermissionsBoundary: !Ref WorkspaceLabPolicy
+                - Sid: LabRoles
+                  Effect: Allow
+                  Action:
+                    - iam:DeleteRole
+                    - iam:GetRole
+                    - iam:GetRolePolicy
+                    - iam:ListAttachedRolePolicies
+                    - iam:ListRolePolicies
+                    - iam:PassRole
+                    - iam:TagRole
+                    - iam:UntagRole
+                    - iam:UpdateAssumeRolePolicy
+                  Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aidlc-${EnvironmentName}-lab-*'
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: aidlc:environment
+          Value: !Ref EnvironmentName
+
+  # Lab services for WorkspaceAwsAccess=workshop, attached to the workspace
+  # role and required as the permissions boundary of lab roles. The denies
+  # keep workspaces and lab roles away from this environment's own state,
+  # secrets, stack, functions, logs and images.
+  WorkspaceLabPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: WorkspaceWorkshopAccess
+    Properties:
+      ManagedPolicyName: !Sub 'aidlc-${EnvironmentName}-workspace-lab'
+      Description: !Sub 'Lab services for aidlc-${EnvironmentName} workspaces; permissions boundary of aidlc-${EnvironmentName}-lab-* roles'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: LabServices
+            Effect: Allow
+            Action:
+              - apigateway:*
+              - aws-marketplace:Subscribe
+              - aws-marketplace:ViewSubscriptions
+              - bedrock:*
+              - bedrock-agentcore:*
+              - bedrock-mantle:*
+              - cloudformation:*
+              - cloudwatch:*
+              - dynamodb:*
+              - ecr:*
+              - events:*
+              - lambda:*
+              - logs:*
+              - s3:*
+              - secretsmanager:*
+              - sns:*
+              - sqs:*
+              - ssm:*
+              - states:*
+              - sts:GetCallerIdentity
+              - xray:*
+            Resource: '*'
+          - Sid: DenyPlatformBuckets
+            Effect: Deny
+            Action: s3:*
+            Resource:
+              - !GetAtt TerraformStateBucket.Arn
+              - !Sub '${TerraformStateBucket.Arn}/*'
+              - !GetAtt CloudFrontLogBucket.Arn
+              - !Sub '${CloudFrontLogBucket.Arn}/*'
+          - Sid: DenyPlatformSecrets
+            Effect: Deny
+            Action: secretsmanager:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:aidlc/${EnvironmentName}/*'
+              - !GetAtt AuroraCluster.MasterUserSecret.SecretArn
+          - Sid: DenyPlatformParameters
+            Effect: Deny
+            Action: ssm:*
+            Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/aidlc/${EnvironmentName}/*'
+          - Sid: DenyPlatformFunctions
+            Effect: Deny
+            Action: lambda:*
+            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aidlc-${EnvironmentName}-*'
+          - Sid: DenyPlatformStack
+            Effect: Deny
+            Action: cloudformation:*
+            Resource: !Ref AWS::StackId
+          - Sid: DenyPlatformLogs
+            Effect: Deny
+            Action: logs:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aidlc/${EnvironmentName}/*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/eks/aidlc-${EnvironmentName}/*'
+          - Sid: DenyPlatformImageWrites
+            Effect: Deny
+            Action:
+              - ecr:BatchDeleteImage
+              - ecr:CompleteLayerUpload
+              - ecr:Delete*
+              - ecr:InitiateLayerUpload
+              - ecr:Put*
+              - ecr:SetRepositoryPolicy
+              - ecr:UploadLayerPart
+            Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/aidlc-${EnvironmentName}/*'
+
+  # aidlc-workshop-<env>: console access for workshop participants and
+  # presenters: read-only console, Amazon Bedrock (playground), and view
+  # access to the cluster without Kubernetes Secrets.
+  WorkshopRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'aidlc-workshop-${EnvironmentName}'
+      Description: !Sub 'Workshop console access to aidlc-${EnvironmentName}'
+      MaxSessionDuration: 14400
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If
+                - HasWorkshopPrincipals
+                - !Ref WorkshopRoleTrustedPrincipalArns
+                - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - sts:AssumeRole
+              - sts:SetSourceIdentity
+              - sts:TagSession
+            Condition: !If
+              - HasWorkshopPrincipals
+              - !If
+                - HasWorkshopExternalId
+                - StringEquals:
+                    sts:ExternalId: !Ref WorkshopRoleExternalId
+                - !Ref AWS::NoValue
+              # No principals configured: a condition no caller matches.
+              - StringEquals:
+                  aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aidlc-workshop-${EnvironmentName}-no-principals-configured'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess'
+      Policies:
+        - PolicyName: workshop
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: BedrockPlayground
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock:CountTokens
+                  - bedrock:Get*
+                  - bedrock:List*
+                  - bedrock-mantle:CreateInference
+                  - bedrock-mantle:Get*
+                  - bedrock-mantle:List*
+                  - aws-marketplace:ViewSubscriptions
+                Resource: '*'
+              # Terraform state can hold Coder tokens, and build details hold
+              # the CloudFormation response URLs.
+              - Sid: DenyPlatformData
+                Effect: Deny
+                Action:
+                  - codebuild:BatchGetBuilds
+                  - s3:GetObject*
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub '${TerraformStateBucket.Arn}/*'
+                  - !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/aidlc-${EnvironmentName}-*'
+                  - !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:*'
       Tags:
         - Key: aidlc:environment
           Value: !Ref EnvironmentName
@@ -1243,6 +1522,18 @@ Resources:
           AccessScope:
             Type: cluster
 
+  # Cluster-wide view without Secrets (AmazonEKSAdminViewPolicy would
+  # include them).
+  WorkshopAccessEntry:
+    Type: AWS::EKS::AccessEntry
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !GetAtt WorkshopRole.Arn
+      AccessPolicies:
+        - PolicyArn: !Sub 'arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSViewPolicy'
+          AccessScope:
+            Type: cluster
+
   CoderServerPodIdentity:
     Type: AWS::EKS::PodIdentityAssociation
     Properties:
@@ -1614,6 +1905,14 @@ Resources:
             Value: !GetAtt Distribution.DomainName
           - Name: TF_STATE_BUCKET
             Value: !Ref TerraformStateBucket
+          - Name: KMS_KEY_ARN
+            Value: !GetAtt KmsKey.Arn
+          - Name: SERVICE_CIDR
+            Value: 172.20.0.0/16
+          - Name: WORKSPACE_MAX_VCPUS
+            Value: !Ref WorkspaceMaxVcpus
+          - Name: PROVISIONER_REPLICAS
+            Value: !Ref ProvisionerReplicas
       Source:
         Type: NO_SOURCE
         BuildSpec: |
@@ -1804,6 +2103,8 @@ Resources:
       # license is applied) without passing the license itself.
       LicenseSignature: !If [HasLicense, !Select [2, !Split ['.', !Ref CoderLicense]], none]
       KubernetesVersion: !Ref KubernetesVersion
+      WorkspaceMaxVcpus: !Ref WorkspaceMaxVcpus
+      ProvisionerReplicas: !Ref ProvisionerReplicas
 
   DeployWaitHandle:
     Type: AWS::CloudFormation::WaitConditionHandle
@@ -1852,6 +2153,18 @@ Outputs:
   WorkspaceRoleArn:
     Description: IAM role of workspace pods (service account coder-ws, EKS Pod Identity)
     Value: !GetAtt WorkspaceRole.Arn
+
+  WorkspaceAwsAccess:
+    Description: AWS access level of workspace pods
+    Value: !Ref WorkspaceAwsAccess
+
+  WorkshopRoleArn:
+    Description: Console role for workshop participants (read-only, Amazon Bedrock, cluster view)
+    Value: !GetAtt WorkshopRole.Arn
+
+  WorkshopRoleSwitchUrl:
+    Description: Console switch-role link for aidlc-workshop-<env>
+    Value: !Sub 'https://signin.aws.amazon.com/switchrole?roleName=${WorkshopRole}&account=${AWS::AccountId}&displayName=aidlc-${EnvironmentName}'
 
   WorkspaceImageRepositoryPrefix:
     Description: ECR repository prefix of the workspace images
